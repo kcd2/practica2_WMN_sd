@@ -2,6 +2,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -50,6 +52,112 @@ void leer_ultima_peticion(char *buffer, size_t tam) {
         fclose(f);
     }
     snprintf(buffer, tam, "Ninguna petición registrada todavía");
+}
+
+// copia el texto escapando lo que rompería el JSON (comillas, barras y caracteres de control)
+void escapar_json(const char *texto, char *destino, size_t tam) {
+    size_t j = 0;
+    for (size_t i = 0; texto[i] != '\0' && j + 7 < tam; i++) {
+        unsigned char c = (unsigned char)texto[i];
+        if (c == '"' || c == '\\') {
+            destino[j++] = '\\';
+            destino[j++] = (char)c;
+        } else if (c < 0x20) {
+            j += snprintf(destino + j, tam - j, "\\u%04x", c);
+        } else {
+            destino[j++] = (char)c;
+        }
+    }
+    destino[j] = '\0';
+}
+
+// registro de auditoría (#30). Cada evento responde a: cuándo (fecha_hora), quién (origen + id_origen),
+// desde dónde (ip), qué (accion), a qué (recurso), resultado (OK o ERROR) y detalle.
+// Se guarda en la tabla auditoria (la enseña API_Central) y en db_data/auditoria.log (un JSON por línea).
+// origen: WS, FO, CENTRAL, WM_W o REGISTRY
+// accion: AUTENTICACION_OK, AUTENTICACION_FALLIDA, AUTORIZACION_DENEGADA, MENSAJE_RECHAZADO, CLAVE_REVOCADA,
+//         FUGA, REPARADO, CAMBIO_ESTADO, BLOQUEO, ACTIVACION, PETICION_FO, INICIO_RIEGO, FIN_RIEGO,
+//         ALERTA_CLIMA, ALERTA_CANCELADA, ERROR
+// Nunca se pasan claves ni credenciales en el detalle.
+void auditar(const char *origen, const char *id_origen, const char *ip, const char *accion,
+             const char *recurso, const char *resultado, const char *detalle) {
+    char fecha_hora[32];
+    time_t ahora = time(NULL);
+    struct tm tm_utc;
+    gmtime_r(&ahora, &tm_utc);
+    strftime(fecha_hora, sizeof(fecha_hora), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); // ISO 8601 en UTC
+    if (id_origen == NULL) {
+        id_origen = "";
+    }
+    if (ip == NULL) {
+        ip = "N/A";
+    }
+    if (recurso == NULL) {
+        recurso = "";
+    }
+    if (detalle == NULL) {
+        detalle = "";
+    }
+
+    // 1) tabla auditoria: cada proceso hijo abre su propia conexión y busy_timeout evita que se pisen
+    sqlite3 *db = NULL;
+    if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 3000);
+        sqlite3_stmt *stmt = NULL;
+        const char *sql = "INSERT INTO auditoria (fecha_hora, origen, id_origen, ip, accion, recurso, resultado, detalle) VALUES (?, ?, ?, ?, ?, ?, ?, ?);";
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, fecha_hora, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, origen, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 3, id_origen, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, ip, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 5, accion, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 6, recurso, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 7, resultado, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 8, detalle, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+                fprintf(stderr, "[AUDITORIA] No se pudo guardar el evento en SQLite.\n");
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+
+    // 2) copia en fichero: O_APPEND hace que cada línea se añada al final aunque escriban varios procesos
+    char e_origen[64], e_id[128], e_ip[64], e_accion[64], e_recurso[128], e_resultado[16], e_detalle[1024];
+    escapar_json(origen, e_origen, sizeof(e_origen));
+    escapar_json(id_origen, e_id, sizeof(e_id));
+    escapar_json(ip, e_ip, sizeof(e_ip));
+    escapar_json(accion, e_accion, sizeof(e_accion));
+    escapar_json(recurso, e_recurso, sizeof(e_recurso));
+    escapar_json(resultado, e_resultado, sizeof(e_resultado));
+    escapar_json(detalle, e_detalle, sizeof(e_detalle));
+    char linea[2048];
+    int n = snprintf(linea, sizeof(linea),
+                     "{\"fecha_hora\":\"%s\",\"origen\":\"%s\",\"id_origen\":\"%s\",\"ip\":\"%s\",\"accion\":\"%s\","
+                     "\"recurso\":\"%s\",\"resultado\":\"%s\",\"detalle\":\"%s\"}\n",
+                     fecha_hora, e_origen, e_id, e_ip, e_accion, e_recurso, e_resultado, e_detalle);
+    int fd = open("db_data/auditoria.log", O_WRONLY | O_CREAT | O_APPEND, 0640);
+    if (fd != -1) {
+        if (write(fd, linea, n) != n) {
+            fprintf(stderr, "[AUDITORIA] No se pudo escribir en auditoria.log.\n");
+        }
+        close(fd);
+    }
+}
+
+// guarda la última petición de un operario para que API_Central enseñe su actividad (#18)
+void anotar_peticion_operario(sqlite3 *db, const char *id_operario, const char *id_estacion, const char *resultado) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "UPDATE operarios SET ultima_peticion = CAST(strftime('%s','now') AS INTEGER), ultima_estacion = ?, ultimo_resultado = ? WHERE id = ?;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, resultado, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, id_operario, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            fprintf(stderr, "[CENTRAL] No se pudo guardar la última petición de %s.\n", id_operario);
+        }
+    }
+    sqlite3_finalize(stmt);
 }
 
 // añade una columna si todavía no existe en la tabla
@@ -744,6 +852,7 @@ void *hilo_consumidor_kafka(void *arg) {
                     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
                         sqlite3_busy_timeout(db, 2000);
                         int operario_autorizado = 0;
+                        const char *resultado_fo = NULL; // lo que se contesta al FO, para guardarlo en operarios
                         int consulta_operario_ok = sqlite3_prepare_v2(db, "SELECT 1 FROM operarios WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK;
                         if (consulta_operario_ok) {
                             sqlite3_bind_text(stmt, 1, id_operario, -1, SQLITE_TRANSIENT);
@@ -791,6 +900,7 @@ void *hilo_consumidor_kafka(void *arg) {
                             } else if (!estacion_existe) {
                                 char msg_error[256];
                                 snprintf(msg_error, sizeof(msg_error), "%s#%s#ERROR_NO_EXISTE", id_operario, id_estacion);
+                                resultado_fo = "ERROR_NO_EXISTE";
                                 if (guardar_mensaje_pendiente(db, "wm_respuestas_fo", msg_error) != 0) {
                                     procesado_ok = 0;
                                 }
@@ -818,6 +928,7 @@ void *hilo_consumidor_kafka(void *arg) {
                                         char info[256];
                                         snprintf(info, sizeof(info), "Operario %s solicitó %s -> AUTORIZADO", id_operario, id_estacion);
                                         guardar_ultima_peticion(info);
+                                        resultado_fo = "AUTORIZADO";
                                     } else {
                                         sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
                                         procesado_ok = 0;
@@ -826,6 +937,7 @@ void *hilo_consumidor_kafka(void *arg) {
                                     sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
                                     char mensaje_denegado[256];
                                     snprintf(mensaje_denegado, sizeof(mensaje_denegado), "%s#%s#DENEGADO", id_operario, id_estacion);
+                                    resultado_fo = "DENEGADO";
                                     if (guardar_mensaje_pendiente(db, "wm_respuestas_fo", mensaje_denegado) != 0) {
                                         procesado_ok = 0;
                                     }
@@ -852,12 +964,14 @@ void *hilo_consumidor_kafka(void *arg) {
                                 } else if (strcmp(operario_actual, id_operario) == 0) {
                                     char mensaje_autorizado[256];
                                     snprintf(mensaje_autorizado, sizeof(mensaje_autorizado), "%s#%s#AUTORIZADO", id_operario, id_estacion);
+                                    resultado_fo = "AUTORIZADO";
                                     if (guardar_mensaje_pendiente(db, "wm_respuestas_fo", mensaje_autorizado) != 0) {
                                         procesado_ok = 0;
                                     }
                                 } else {
                                     char mensaje_denegado[256];
                                     snprintf(mensaje_denegado, sizeof(mensaje_denegado), "%s#%s#DENEGADO", id_operario, id_estacion);
+                                    resultado_fo = "DENEGADO";
                                     if (guardar_mensaje_pendiente(db, "wm_respuestas_fo", mensaje_denegado) != 0) {
                                         procesado_ok = 0;
                                     }
@@ -868,10 +982,14 @@ void *hilo_consumidor_kafka(void *arg) {
                                 if (guardar_mensaje_pendiente(db, "wm_respuestas_fo", mensaje_denegado) != 0) {
                                     procesado_ok = 0;
                                 }
+                                resultado_fo = "DENEGADO";
                                 char info[256];
                                 snprintf(info, sizeof(info), "Operario %s solicitó %s -> DENEGADO (%s)", id_operario, id_estacion, estado_texto);
                                 guardar_ultima_peticion(info);
                             }
+                        }
+                        if (resultado_fo != NULL && procesado_ok) {
+                            anotar_peticion_operario(db, id_operario, id_estacion, resultado_fo);
                         }
                         sqlite3_close(db);
                     } else {
@@ -1273,13 +1391,38 @@ int main(int argc, char *argv[]) {
                              "riego_fin INTEGER DEFAULT NULL);"
                              "CREATE TABLE IF NOT EXISTS operarios ("
                              "id TEXT PRIMARY KEY, "
-                             "nombre TEXT);"
+                             "nombre TEXT, "
+                             "ultima_peticion INTEGER DEFAULT NULL, "
+                             "ultima_estacion TEXT DEFAULT NULL, "
+                             "ultimo_resultado TEXT DEFAULT NULL);"
                              "CREATE TABLE IF NOT EXISTS kafka_outbox ("
                              "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                              "topic TEXT NOT NULL, "
                              "payload TEXT NOT NULL, "
                              "creado INTEGER NOT NULL, "
-                             "entregado INTEGER NOT NULL DEFAULT 0);";
+                             "entregado INTEGER NOT NULL DEFAULT 0);"
+                             // alertas de clima que WM_W crea y borra por API_Central (una por estación)
+                             "CREATE TABLE IF NOT EXISTS alertas ("
+                             "id_ws TEXT PRIMARY KEY, "
+                             "motivo TEXT NOT NULL, "
+                             "ciudad TEXT NOT NULL, "
+                             "temperatura REAL, "
+                             "fecha_hora TEXT NOT NULL);"
+                             // auditoría (#30): los triggers impiden modificar o borrar eventos, solo se añaden
+                             "CREATE TABLE IF NOT EXISTS auditoria ("
+                             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                             "fecha_hora TEXT NOT NULL, "
+                             "origen TEXT NOT NULL, "
+                             "id_origen TEXT, "
+                             "ip TEXT, "
+                             "accion TEXT NOT NULL, "
+                             "recurso TEXT, "
+                             "resultado TEXT NOT NULL, "
+                             "detalle TEXT);"
+                             "CREATE TRIGGER IF NOT EXISTS auditoria_sin_cambios BEFORE UPDATE ON auditoria "
+                             "BEGIN SELECT RAISE(ABORT, 'la auditoria no se puede modificar'); END;"
+                             "CREATE TRIGGER IF NOT EXISTS auditoria_sin_borrados BEFORE DELETE ON auditoria "
+                             "BEGIN SELECT RAISE(ABORT, 'la auditoria no se puede borrar'); END;";
     char *err_init = NULL;
     int init_ok = sqlite3_exec(db_init, sql_create, NULL, NULL, &err_init) == SQLITE_OK;
     if (!init_ok) {
@@ -1309,6 +1452,16 @@ int main(int argc, char *argv[]) {
         init_ok = 0;
     }
     if (init_ok && asegurar_columna(db_init, "estaciones", "riego_fin", "INTEGER DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    // última actividad de cada operario (para GET /api/operarios); se añaden si la BD es de antes
+    if (init_ok && asegurar_columna(db_init, "operarios", "ultima_peticion", "INTEGER DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    if (init_ok && asegurar_columna(db_init, "operarios", "ultima_estacion", "TEXT DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    if (init_ok && asegurar_columna(db_init, "operarios", "ultimo_resultado", "TEXT DEFAULT NULL") != 0) {
         init_ok = 0;
     }
     if (init_ok && cargar_estaciones_config(db_init) != 0) {
@@ -1367,6 +1520,8 @@ int main(int argc, char *argv[]) {
                 close(s_http);
             }
 
+            char *ip_cliente = inet_ntoa(dir_cliente.sin_addr); // IP de la estación, para la auditoría
+
             recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
             if (recibidos > 0) {
                 mensaje[recibidos] = '\0';
@@ -1411,12 +1566,17 @@ int main(int argc, char *argv[]) {
                                     guardar_ultima_peticion(info);
                                     printf(">>> BD: Estación %s (%s) autorizada; esperando latido del Monitor <<<\n", id_estacion, ubicacion_autorizada);
                                     snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion autorizada correctamente\n");
+                                    char detalle[512];
+                                    snprintf(detalle, sizeof(detalle), "REGISTRO aceptado (%s)", ubicacion_autorizada);
+                                    auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_OK", "CENTRAL", "OK", detalle);
                                 } else {
                                     snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al actualizar estacion\n");
+                                    auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_FALLIDA", "CENTRAL", "ERROR", "REGISTRO: fallo al actualizar la estacion en la BD");
                                 }
                             } else if (!autorizada) {
                                 printf(">>> REGISTRO RECHAZADO: estación %s no autorizada <<<\n", id_estacion);
                                 snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
+                                auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_FALLIDA", "CENTRAL", "ERROR", "REGISTRO rechazado: estacion no autorizada");
                             } else {
                                 snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al preparar registro\n");
                             }
