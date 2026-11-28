@@ -11,12 +11,19 @@
 #include <string.h>
 #include <signal.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <curl/curl.h>
 
 char *servidor_ip;
 char *servidor_puerto;
 char *puerto_local_engine;
 char *id_estacion;
 char *ubicacion;
+
+char url_registry[256];         // https://<central>:8443 o lo que diga REGISTRY_URL
+const char *ca_registry = NULL; // certificado del Registry (REGISTRY_CA); sin él se usan las CA del sistema
+char ruta_credencial[256];      // ws_data/<id>_credencial.txt
 
 int s_local_servidor = -1;
 int s_engine_cliente = -1;
@@ -340,6 +347,158 @@ void *hilo_servidor_engine(void *arg)
     return NULL;
 }
 
+// libcurl entrega la respuesta del Registry por trozos: la vamos guardando aquí
+struct respuesta_http {
+    char datos[1024];
+    size_t usado;
+};
+
+size_t guardar_respuesta(char *trozo, size_t tam, size_t n, void *destino)
+{
+    struct respuesta_http *r = (struct respuesta_http *)destino;
+    size_t bytes = tam * n;
+    size_t caben = sizeof(r->datos) - 1 - r->usado;
+    if (bytes > caben) {
+        bytes = caben; // las respuestas del Registry son cortas; si no cabe, se recorta
+    }
+    memcpy(r->datos + r->usado, trozo, bytes);
+    r->usado += bytes;
+    r->datos[r->usado] = '\0';
+    return tam * n;
+}
+
+// petición HTTPS a WM_Registry. Devuelve el código HTTP (201, 404...) o 0 si no se pudo conectar
+long peticion_registry(const char *metodo, const char *cuerpo_json, struct respuesta_http *respuesta)
+{
+    char url[512];
+    long codigo = 0;
+    struct curl_slist *cabeceras = NULL;
+    CURL *curl = curl_easy_init();
+    if (curl == NULL) {
+        return 0;
+    }
+    respuesta->usado = 0;
+    respuesta->datos[0] = '\0';
+    snprintf(url, sizeof(url), "%s/registry/estaciones/%s", url_registry, id_estacion);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, metodo);
+    if (cuerpo_json != NULL) {
+        cabeceras = curl_slist_append(cabeceras, "Content-Type: application/json");
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, cabeceras);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, cuerpo_json);
+    }
+    // canal seguro: se comprueba que el certificado es el del Registry y que coincide con el nombre del servidor.
+    // No se desactiva nunca, porque entonces cualquiera podría hacerse pasar por el Registry
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (ca_registry != NULL) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca_registry); // cert.pem autofirmado del Registry
+    }
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, guardar_respuesta);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, respuesta);
+
+    CURLcode resultado = curl_easy_perform(curl);
+    if (resultado == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &codigo);
+    } else {
+        fprintf(stderr, "[MONITOR] No se pudo conectar con WM_Registry (%s): %s\n", url_registry, curl_easy_strerror(resultado));
+    }
+    curl_slist_free_all(cabeceras);
+    curl_easy_cleanup(curl);
+    return codigo;
+}
+
+// saca el valor de un campo de texto de un JSON sencillo: "credencial":"abc" -> abc
+int leer_campo_json(const char *json, const char *campo, char *valor, size_t tam)
+{
+    char patron[64];
+    snprintf(patron, sizeof(patron), "\"%s\":\"", campo);
+    const char *inicio = strstr(json, patron);
+    if (inicio == NULL) {
+        return -1;
+    }
+    inicio += strlen(patron);
+    const char *fin = strchr(inicio, '"');
+    if (fin == NULL || fin == inicio || (size_t)(fin - inicio) >= tam) {
+        return -1;
+    }
+    memcpy(valor, inicio, fin - inicio);
+    valor[fin - inicio] = '\0';
+    return 0;
+}
+
+// guarda la credencial en un fichero que solo puede leer el usuario (permisos 600) y fuera del repositorio
+int guardar_credencial(const char *credencial)
+{
+    mkdir("ws_data", 0700);
+    int fd = open(ruta_credencial, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd == -1) {
+        return -1;
+    }
+    fchmod(fd, 0600); // por si el fichero ya existía con otros permisos
+    size_t n = strlen(credencial);
+    int ok = write(fd, credencial, n) == (ssize_t)n && write(fd, "\n", 1) == 1;
+    close(fd);
+    if (!ok) {
+        return -1;
+    }
+    return 0;
+}
+
+// opción del menú: alta en WM_Registry por HTTPS y guardado de la credencial que devuelve
+void alta_registry(void)
+{
+    char ubicacion_json[256];
+    char cuerpo[320];
+    char credencial[256];
+    struct respuesta_http respuesta;
+    size_t j = 0;
+
+    // la ubicación va dentro de un JSON: escapamos comillas y barras para no romperlo
+    for (size_t i = 0; ubicacion[i] != '\0' && j < sizeof(ubicacion_json) - 2; i++) {
+        if (ubicacion[i] == '"' || ubicacion[i] == '\\') {
+            ubicacion_json[j++] = '\\';
+        }
+        ubicacion_json[j++] = ubicacion[i];
+    }
+    ubicacion_json[j] = '\0';
+    snprintf(cuerpo, sizeof(cuerpo), "{\"ubicacion\":\"%s\"}", ubicacion_json);
+
+    printf("[MONITOR] Solicitando alta de %s en WM_Registry (%s)...\n", id_estacion, url_registry);
+    long codigo = peticion_registry("POST", cuerpo, &respuesta);
+    if (codigo == 201) {
+        if (leer_campo_json(respuesta.datos, "credencial", credencial, sizeof(credencial)) != 0) {
+            fprintf(stderr, "[MONITOR] El Registry dio el alta pero su respuesta no trae la credencial.\n");
+        } else if (guardar_credencial(credencial) != 0) {
+            fprintf(stderr, "[MONITOR] Alta hecha, pero no se pudo guardar la credencial en %s\n", ruta_credencial);
+        } else {
+            printf("[MONITOR] Alta correcta. Credencial guardada en %s\n", ruta_credencial); // nunca se imprime la credencial
+        }
+    } else if (codigo == 409) {
+        printf("[MONITOR] %s ya estaba dada de alta en WM_Registry. Si se perdio la credencial, hay que darla de baja y de alta otra vez.\n", id_estacion);
+    } else if (codigo != 0) {
+        fprintf(stderr, "[MONITOR] WM_Registry respondio %ld: %s\n", codigo, respuesta.datos);
+    }
+}
+
+// opción del menú: baja en WM_Registry; la credencial local se borra porque ya no sirve
+void baja_registry(void)
+{
+    struct respuesta_http respuesta;
+    printf("[MONITOR] Solicitando baja de %s en WM_Registry (%s)...\n", id_estacion, url_registry);
+    long codigo = peticion_registry("DELETE", NULL, &respuesta);
+    if (codigo == 200) {
+        unlink(ruta_credencial);
+        printf("[MONITOR] Baja correcta en WM_Registry. Credencial local borrada.\n");
+    } else if (codigo == 404) {
+        unlink(ruta_credencial);
+        printf("[MONITOR] %s no estaba dada de alta en WM_Registry.\n", id_estacion);
+    } else if (codigo != 0) {
+        fprintf(stderr, "[MONITOR] WM_Registry respondio %ld: %s\n", codigo, respuesta.datos);
+    }
+}
+
 // registra el Monitor y arranca sus hilos de comunicación
 int main(int argc, char *argv[])
 {
@@ -355,6 +514,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Error. Faltan parametros de conexion y registro.\n");
         fprintf(stderr, "Sintaxis: %s <ip_central> <puerto_central> <puerto_local_engine> <id_estacion> <ubicacion>\n", argv[0]);
         fprintf(stderr, "Ejemplo : %s 127.0.0.1 8080 9090 WS-01 \"River Park\"\n", argv[0]);
+        fprintf(stderr, "Opcional: REGISTRY_URL=https://host:8443 y REGISTRY_CA=cert.pem para WM_Registry\n");
         return 1;
     }
 
@@ -363,6 +523,20 @@ int main(int argc, char *argv[])
     puerto_local_engine = argv[3];
     id_estacion = argv[4];
     ubicacion = argv[5];
+
+    // WM_Registry: por defecto está junto a Central en el puerto 8443
+    curl_global_init(CURL_GLOBAL_DEFAULT); // una sola vez y antes de crear los hilos
+    if (getenv("REGISTRY_URL") != NULL) {
+        snprintf(url_registry, sizeof(url_registry), "%s", getenv("REGISTRY_URL"));
+    } else {
+        snprintf(url_registry, sizeof(url_registry), "https://%s:8443", servidor_ip);
+    }
+    size_t largo_url = strlen(url_registry);
+    if (largo_url > 0 && url_registry[largo_url - 1] == '/') {
+        url_registry[largo_url - 1] = '\0'; // así no queda "//registry" en la ruta
+    }
+    ca_registry = getenv("REGISTRY_CA");
+    snprintf(ruta_credencial, sizeof(ruta_credencial), "ws_data/%s_credencial.txt", id_estacion);
 
     snprintf(mensaje, sizeof(mensaje), "REGISTRO#%s#%s\n", id_estacion, ubicacion);
     printf("Intentando registrar [%s - %s] en %s:%s...\n", id_estacion, ubicacion, servidor_ip, servidor_puerto);
@@ -405,8 +579,15 @@ int main(int argc, char *argv[])
             estado_actual = "AVERIADA (FUGA)";
         }
         printf("Estado actual: %s\n", estado_actual);
+        if (access(ruta_credencial, F_OK) == 0) {
+            printf("WM_Registry: dada de alta (credencial guardada)\n");
+        } else {
+            printf("WM_Registry: sin credencial\n");
+        }
         printf("1. Notificar AVERIA manualmente a WM_Central\n");
         printf("2. Notificar REPARADO manualmente a WM_Central\n");
+        printf("3. Darse de alta en WM_Registry\n");
+        printf("4. Darse de baja en WM_Registry\n");
         printf("Seleccione opcion: ");
 
         if (fgets(opcion, sizeof(opcion), stdin) == NULL)
@@ -437,6 +618,14 @@ int main(int argc, char *argv[])
                 comando_engine = 2;
                 pthread_mutex_unlock(&mutex_estado_monitor);
             }
+        }
+        else if (op == 3)
+        {
+            alta_registry();
+        }
+        else if (op == 4)
+        {
+            baja_registry();
         }
     }
 
