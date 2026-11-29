@@ -45,6 +45,8 @@ Menú de Central:
 
 En las tres opciones se puede indicar el ID de una estación o `TODAS`.
 
+Las mismas órdenes se pueden dar desde el panel web (apartado *Mando de Central*). Es la forma de usarlas cuando Central está en Railway, porque allí el contenedor no tiene teclado y el menú de consola se desactiva.
+
 ### WM_WS_M (Monitor)
 
 Al arrancar se registra en Central (reintenta hasta 20 veces, una por segundo, por si Central todavía no está levantada). Después:
@@ -89,6 +91,24 @@ Central sirve `dashboard/index.html` en el puerto HTTP. La página consulta `GET
   ]
 }
 ```
+
+Desde el apartado *Mando de Central* del panel se envían las órdenes con `POST /api/ordenes`:
+
+```json
+{ "accion": "BLOQUEAR", "destino": "WS-01" }
+```
+
+`accion` puede ser `INICIAR_RIEGO`, `BLOQUEAR` o `ACTIVAR`, y `destino` es el ID de una estación o `TODAS`. Central ejecuta la misma función que el menú de consola (`ejecutar_orden_central`). La petición tiene que llevar en la cabecera `X-API-Key` la clave del panel, que Central compara con su variable de entorno `CLAVE_PANEL`; si la variable no está definida, el panel no acepta órdenes.
+
+| Código | Cuándo |
+|---|---|
+| `200` | La orden se ha aplicado; devuelve en cuántas estaciones (`aplicadas` de `total`) |
+| `400` | Falta `accion` o `destino`, o no son válidos |
+| `401` | Falta la clave o no es correcta |
+| `404` | La estación no existe |
+| `409` | La estación existe, pero su estado no permite la orden (por ejemplo, regar en una que no está disponible) |
+
+Cada orden queda en la auditoría: quién (`CENTRAL` con `PANEL` o `MENU`), desde qué IP, qué acción y en qué estación. También se anotan los intentos con una clave incorrecta.
 
 ## Estados de una estación
 
@@ -152,7 +172,7 @@ Desde la raíz del repositorio, Docker Compose construye y arranca los servicios
 docker compose up --build -d
 ```
 
-El panel está disponible en [http://localhost:8081](http://localhost:8081). La API que utiliza el panel es `GET /api/status`. Para seguir los mensajes de Central:
+El panel está disponible en [http://localhost:8081](http://localhost:8081). La API que utiliza el panel es `GET /api/status`. Para dar órdenes desde el panel, antes de arrancar se define la clave en un fichero `.env` junto a `docker-compose.yml` (está en `.gitignore`, no se sube), con una línea como `CLAVE_PANEL=una-clave-larga`. Para seguir los mensajes de Central:
 
 ```bash
 docker compose logs -f central
@@ -189,10 +209,10 @@ Los nombres `broker`, `central` y los nombres de servicio de Compose resuelven d
 
 ## Compilación sin Docker
 
-En Ubuntu hacen falta `gcc`, `librdkafka-dev` y `libsqlite3-dev`:
+En Ubuntu hacen falta `gcc`, `librdkafka-dev`, `libsqlite3-dev` y `libssl-dev`:
 
 ```bash
-gcc -o central_app WM_Central/WM_Central.c -lsqlite3 -lrdkafka -lpthread
+gcc -o central_app WM_Central/WM_Central.c comun/cifrado.c -lsqlite3 -lrdkafka -lpthread -lcrypto
 gcc -o WM_WS_M WM_WS/WM_WS_M.c -lpthread
 gcc -o WM_WS_E WM_WS/WM_WS_E.c -lrdkafka -lpthread
 gcc -o fo_app WM_FO/WM_FO.c -lrdkafka
@@ -223,7 +243,8 @@ Más en detalle:
 | Parar el contenedor de un Engine | El Monitor informa de `ENGINE_DESCONECTADO` y la estación pasa a `FUGA` |
 | Parar el contenedor de un Monitor | A los 15 s la estación aparece `DESCONECTADA`; el riego en curso no se interrumpe |
 | Parar Central | Los Engine no aceptan riegos nuevos y el FO avisa de que no puede conectar; al volver Central se recupera el estado |
-| Bloquear y activar desde el menú de Central | La estación pasa a `FUERA_SERVICIO` y vuelve a `DISPONIBLE` |
+| Bloquear y activar desde el menú de Central o desde el panel | La estación pasa a `FUERA_SERVICIO` y vuelve a `DISPONIBLE` |
+| Orden desde el panel sin clave o con una clave incorrecta | Central responde `401` y lo anota en la auditoría |
 
 ## Ejecución en equipos distintos
 
@@ -247,6 +268,8 @@ docker run -it --name fo1 -v fo1_data:/app/fo_data wm_fo ./fo_app <host_kafka:pu
 Para lanzar más estaciones en el mismo equipo basta con repetir el par cambiando el nombre de los contenedores, el puerto local y el ID (por ejemplo `wsm2`, `wse2`, `5001` y `WS-02`). Los ID tienen que estar en `config/estaciones.txt` de Central.
 
 En la nube, Central necesita dos accesos: el puerto TCP al que se conectan los Monitor y el puerto HTTP del panel. Kafka tiene que anunciar (`advertised.listeners`) una dirección que sea alcanzable desde los equipos del laboratorio, porque es la que usan Engine y FO para conectarse.
+
+En el servicio de Central de Railway hay que definir las variables `CLAVE_PANEL` (la clave del *Mando de Central*) y `TRUST_PROXY=1`, para que la auditoría guarde la IP real del navegador y no la del proxy de Railway. El panel se abre con el dominio HTTPS que da Railway, así que la clave viaja cifrada.
 
 ## Release 2 (en desarrollo)
 

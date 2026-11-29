@@ -31,6 +31,8 @@ services:
         context: .
         dockerfile: Dockerfile
       command: ["./central_app", "8080", "broker:29092"]
+      environment:
+        CLAVE_PANEL: ${CLAVE_PANEL:-}
       ports:
         - "8080:8080" 
         - "8081:8081"

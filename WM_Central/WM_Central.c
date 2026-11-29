@@ -1,9 +1,11 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -14,6 +16,8 @@
 #include <sqlite3.h>
 #include <pthread.h>
 #include <librdkafka/rdkafka.h>
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
 
 int s = -1;      // socket servidor TCP (estaciones)
 int s_http = -1; // socket servidor HTTP (panel web)
@@ -1085,6 +1089,75 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion) {
     return cambios;
 }
 
+// aplica una orden del mando de Central (1 iniciar riego, 2 bloquear, 3 activar) a una estación o a TODAS.
+// La usan el menú de consola y el panel web; cada estación queda en la auditoría con quién y desde dónde.
+// Devuelve en cuántas estaciones se ha aplicado (-1 si falla la BD) y deja en total cuántas se eligieron.
+int aplicar_orden_central(int opcion, const char *destino, const char *id_origen, const char *ip, int *total) {
+    const char *acciones[] = {"", "INICIO_RIEGO", "BLOQUEO", "ACTIVACION"};
+    const char *nombres[] = {"", "iniciar riego", "bloquear", "activar"};
+    char ids[256][128];
+    int cantidad = 0;
+    int aplicadas = 0;
+    int fallos_bd = 0;
+    *total = 0;
+    if (opcion < 1 || opcion > 3) {
+        return -1;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open("db_data/water_management.db", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    sqlite3_stmt *stmt = NULL;
+    const char *consulta;
+    if (strcasecmp(destino, "TODAS") == 0) {
+        consulta = "SELECT id FROM estaciones ORDER BY id;";
+    } else {
+        consulta = "SELECT id FROM estaciones WHERE id = ?;";
+    }
+    if (sqlite3_prepare_v2(db, consulta, -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    if (strcasecmp(destino, "TODAS") != 0) {
+        sqlite3_bind_text(stmt, 1, destino, -1, SQLITE_TRANSIENT);
+    }
+    while (cantidad < 256 && sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *id = sqlite3_column_text(stmt, 0);
+        if (id) {
+            snprintf(ids[cantidad++], sizeof(ids[0]), "%s", (const char *)id);
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (cantidad == 0) {
+        auditar("CENTRAL", id_origen, ip, acciones[opcion], destino, "ERROR", "Orden rechazada: la estacion no existe");
+    }
+    for (int i = 0; i < cantidad; i++) {
+        int resultado = ejecutar_orden_central(db, opcion, ids[i]);
+        char detalle[128];
+        if (resultado > 0) {
+            aplicadas++;
+            snprintf(detalle, sizeof(detalle), "Orden %s aplicada", nombres[opcion]);
+            auditar("CENTRAL", id_origen, ip, acciones[opcion], ids[i], "OK", detalle);
+        } else {
+            if (resultado < 0) {
+                fallos_bd++;
+                snprintf(detalle, sizeof(detalle), "Orden %s no aplicada: error en la base de datos", nombres[opcion]);
+            } else {
+                snprintf(detalle, sizeof(detalle), "Orden %s no aplicada: el estado de la estacion no lo permite", nombres[opcion]);
+            }
+            auditar("CENTRAL", id_origen, ip, acciones[opcion], ids[i], "ERROR", detalle);
+        }
+    }
+    sqlite3_close(db);
+    *total = cantidad;
+    if (aplicadas == 0 && fallos_bd > 0) {
+        return -1;
+    }
+    return aplicadas;
+}
+
 // lee y ejecuta las opciones del menú de Central
 void *hilo_menu_central(void *arg) {
     char *ip_kafka = (char *)arg;
@@ -1101,7 +1174,7 @@ void *hilo_menu_central(void *arg) {
         printf("Seleccione opción: ");
 
         if (!fgets(entrada, sizeof(entrada), stdin)) {
-            printf("\n[CENTRAL] Sin entrada de teclado: menu de consola desactivado.\n");
+            printf("\n[CENTRAL] Sin entrada de teclado: menu de consola desactivado. Las ordenes se dan desde el panel web (Mando de Central).\n");
             return NULL;
         }
         int opcion = atoi(entrada);
@@ -1114,43 +1187,14 @@ void *hilo_menu_central(void *arg) {
             }
             destino[strcspn(destino, "\r\n")] = '\0';
 
-            sqlite3 *db = NULL;
-            if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                sqlite3_busy_timeout(db, 2000);
-                sqlite3_stmt *stmt = NULL;
-                const char *consulta;
-                if (strcasecmp(destino, "TODAS") == 0) {
-                    consulta = "SELECT id FROM estaciones ORDER BY id;";
-                } else {
-                    consulta = "SELECT id FROM estaciones WHERE id = ?;";
-                }
-                char ids[256][128];
-                int cantidad = 0;
-                if (sqlite3_prepare_v2(db, consulta, -1, &stmt, NULL) == SQLITE_OK) {
-                    if (strcasecmp(destino, "TODAS") != 0) {
-                        sqlite3_bind_text(stmt, 1, destino, -1, SQLITE_TRANSIENT);
-                    }
-                    while (cantidad < 256 && sqlite3_step(stmt) == SQLITE_ROW) {
-                        const unsigned char *id = sqlite3_column_text(stmt, 0);
-                        if (id) {
-                            snprintf(ids[cantidad++], sizeof(ids[0]), "%s", (const char *)id);
-                        }
-                    }
-                }
-                sqlite3_finalize(stmt);
-                if (cantidad == 0) {
-                    printf(">> No se encontró ninguna estación autorizada para ese destino.\n");
-                } else {
-                    int aplicadas = 0;
-                    for (int i = 0; i < cantidad; i++) {
-                        int resultado = ejecutar_orden_central(db, opcion, ids[i]);
-                        if (resultado > 0) {
-                            aplicadas++;
-                        }
-                    }
-                    printf(">> Acción aplicada a %d de %d estaciones seleccionadas.\n", aplicadas, cantidad);
-                }
-                sqlite3_close(db);
+            int cantidad = 0;
+            int aplicadas = aplicar_orden_central(opcion, destino, "MENU", NULL, &cantidad);
+            if (aplicadas < 0) {
+                printf(">> No se pudo acceder a la base de datos.\n");
+            } else if (cantidad == 0) {
+                printf(">> No se encontró ninguna estación autorizada para ese destino.\n");
+            } else {
+                printf(">> Acción aplicada a %d de %d estaciones seleccionadas.\n", aplicadas, cantidad);
             }
         } else {
             printf("Opción no válida.\n");
@@ -1159,15 +1203,279 @@ void *hilo_menu_central(void *arg) {
     return NULL;
 }
 
+// envía el bloque entero aunque write lo mande en varios trozos
+void enviar_todo(int cli, const char *datos, size_t largo) {
+    size_t enviados = 0;
+    while (enviados < largo) {
+        ssize_t n = write(cli, datos + enviados, largo - enviados);
+        if (n <= 0) {
+            break;
+        }
+        enviados += (size_t)n;
+    }
+}
+
+// contesta al navegador con un código HTTP y un JSON
+void responder_json(int cli, int codigo, const char *cabeceras_extra, const char *json) {
+    const char *texto = "OK";
+    if (codigo == 400) {
+        texto = "Bad Request";
+    } else if (codigo == 401) {
+        texto = "Unauthorized";
+    } else if (codigo == 404) {
+        texto = "Not Found";
+    } else if (codigo == 405) {
+        texto = "Method Not Allowed";
+    } else if (codigo == 409) {
+        texto = "Conflict";
+    } else if (codigo == 413) {
+        texto = "Payload Too Large";
+    } else if (codigo == 500) {
+        texto = "Internal Server Error";
+    } else if (codigo == 503) {
+        texto = "Service Unavailable";
+    }
+    if (cabeceras_extra == NULL) {
+        cabeceras_extra = "";
+    }
+    char cab[512];
+    int hlen = snprintf(cab, sizeof(cab),
+                        "HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\n"
+                        "Content-Length: %zu\r\nCache-Control: no-store\r\n%sConnection: close\r\n\r\n",
+                        codigo, texto, strlen(json), cabeceras_extra);
+    enviar_todo(cli, cab, (size_t)hlen);
+    enviar_todo(cli, json, strlen(json));
+}
+
+// busca una cabecera sin distinguir mayúsculas (X-API-Key es lo mismo que x-api-key) y copia su valor
+int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nombre, char *valor, size_t tam) {
+    size_t largo_nombre = strlen(nombre);
+    const char *linea = strstr(peticion, "\r\n"); // la primera línea es "MÉTODO RUTA HTTP/1.1"
+    while (linea != NULL && (size_t)(linea - peticion) + 2 < fin_cabeceras) {
+        linea += 2;
+        if (strncasecmp(linea, nombre, largo_nombre) == 0 && linea[largo_nombre] == ':') {
+            const char *inicio = linea + largo_nombre + 1;
+            while (*inicio == ' ' || *inicio == '\t') {
+                inicio++;
+            }
+            size_t largo = strcspn(inicio, "\r\n");
+            while (largo > 0 && (inicio[largo - 1] == ' ' || inicio[largo - 1] == '\t')) {
+                largo--;
+            }
+            if (largo >= tam) {
+                return 0; // demasiado largo: mejor no usarlo que cortarlo
+            }
+            memcpy(valor, inicio, largo);
+            valor[largo] = '\0';
+            return 1;
+        }
+        linea = strstr(linea, "\r\n");
+    }
+    return 0;
+}
+
+// lee la petición completa: primero las cabeceras y después el cuerpo que anuncia Content-Length.
+// Devuelve los bytes leídos, -1 si el cliente corta o tarda demasiado y -2 si no cabe en el búfer
+int leer_peticion_http(int cli, char *buf, size_t tam, size_t *fin_cabeceras) {
+    size_t total = 0;
+    char *fin = NULL;
+    while (fin == NULL) {
+        if (total >= tam - 1) {
+            return -2;
+        }
+        ssize_t n = read(cli, buf + total, tam - 1 - total);
+        if (n <= 0) {
+            return -1;
+        }
+        total += (size_t)n;
+        buf[total] = '\0';
+        fin = strstr(buf, "\r\n\r\n");
+    }
+    *fin_cabeceras = (size_t)(fin - buf) + 4;
+    size_t largo_cuerpo = 0;
+    char valor[32];
+    if (obtener_cabecera(buf, *fin_cabeceras, "Content-Length", valor, sizeof(valor))) {
+        largo_cuerpo = strtoul(valor, NULL, 10);
+    }
+    if (largo_cuerpo > tam - 1 - *fin_cabeceras) {
+        return -2;
+    }
+    while (total < *fin_cabeceras + largo_cuerpo) {
+        ssize_t n = read(cli, buf + total, *fin_cabeceras + largo_cuerpo - total);
+        if (n <= 0) {
+            return -1;
+        }
+        total += (size_t)n;
+    }
+    buf[*fin_cabeceras + largo_cuerpo] = '\0';
+    return (int)total;
+}
+
+// saca el texto de un campo de un JSON sencillo, por ejemplo {"accion":"BLOQUEAR","destino":"WS-01"}
+int extraer_texto_json(const char *json, const char *campo, char *valor, size_t tam) {
+    char clave[64];
+    snprintf(clave, sizeof(clave), "\"%s\"", campo);
+    const char *p = strstr(json, clave);
+    while (p != NULL) {
+        const char *q = p + strlen(clave);
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+            q++;
+        }
+        if (*q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                q++;
+            }
+            if (*q != '"') {
+                return 0;
+            }
+            q++;
+            size_t largo = strcspn(q, "\"\\");
+            if (q[largo] != '"' || largo == 0 || largo >= tam) {
+                return 0;
+            }
+            memcpy(valor, q, largo);
+            valor[largo] = '\0';
+            return 1;
+        }
+        p = strstr(p + 1, clave); // ese texto era un valor, no el nombre del campo: sigo buscando
+    }
+    return 0;
+}
+
+// un ID solo puede tener letras, números, guion y guion bajo (WS-01), igual que en API_Central
+int id_valido(const char *id) {
+    size_t largo = strlen(id);
+    if (largo == 0 || largo > 32) {
+        return 0;
+    }
+    for (size_t i = 0; i < largo; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!isalnum(c) && c != '-' && c != '_') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// compara las claves en tiempo constante (con su SHA-256), como mismaClave() de API_Central,
+// para que no se pueda adivinar la clave midiendo lo que tarda la respuesta
+int misma_clave(const char *a, const char *b) {
+    unsigned char resumen_a[SHA256_DIGEST_LENGTH];
+    unsigned char resumen_b[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char *)a, strlen(a), resumen_a);
+    SHA256((const unsigned char *)b, strlen(b), resumen_b);
+    return CRYPTO_memcmp(resumen_a, resumen_b, SHA256_DIGEST_LENGTH) == 0;
+}
+
+// IP del navegador para la auditoría. En Railway la conexión llega desde su proxy, así que con
+// TRUST_PROXY se usa la primera IP de X-Forwarded-For (lo mismo que hace API_Central)
+void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *ip, size_t tam) {
+    char reenviada[512];
+    const char *confiar_proxy = getenv("TRUST_PROXY");
+    if (confiar_proxy != NULL && confiar_proxy[0] != '\0' &&
+        obtener_cabecera(peticion, fin_cabeceras, "X-Forwarded-For", reenviada, sizeof(reenviada))) {
+        size_t largo = strspn(reenviada, "0123456789abcdefABCDEF.:");
+        if (largo > 0 && largo < tam) {
+            memcpy(ip, reenviada, largo);
+            ip[largo] = '\0';
+            return;
+        }
+    }
+    struct sockaddr_in dir;
+    socklen_t largo_dir = sizeof(dir);
+    if (getpeername(cli, (struct sockaddr *)&dir, &largo_dir) == 0 &&
+        inet_ntop(AF_INET, &dir.sin_addr, ip, (socklen_t)tam) != NULL) {
+        return;
+    }
+    snprintf(ip, tam, "N/A");
+}
+
+// POST /api/ordenes: las órdenes del menú de Central desde el panel web, porque en Railway Central no tiene
+// teclado. Cuerpo {"accion": "INICIAR_RIEGO" | "BLOQUEAR" | "ACTIVAR", "destino": "WS-01" | "TODAS"}
+// y la clave del panel (variable CLAVE_PANEL) en la cabecera X-API-Key
+void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, const char *ip) {
+    const char *clave_panel = getenv("CLAVE_PANEL");
+    if (clave_panel == NULL || clave_panel[0] == '\0') {
+        responder_json(cli, 503, NULL, "{\"error\":\"El panel no acepta órdenes: falta la variable CLAVE_PANEL en Central\"}");
+        return;
+    }
+    // autenticación: sin la clave correcta no se acepta ninguna orden y el intento queda en la auditoría
+    char clave[256];
+    if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || !misma_clave(clave, clave_panel)) {
+        printf("[PANEL WEB] Orden rechazada desde %s: falta la clave o no es válida.\n", ip);
+        auditar("DESCONOCIDO", "", ip, "AUTENTICACION_FALLIDA", "PANEL", "ERROR", "POST /api/ordenes sin clave valida");
+        responder_json(cli, 401, NULL, "{\"error\":\"Falta la cabecera X-API-Key o la clave no es válida\"}");
+        return;
+    }
+    const char *cuerpo = peticion + fin_cabeceras;
+    char accion[32] = "";
+    char destino[64] = "";
+    int opcion = 0;
+    if (extraer_texto_json(cuerpo, "accion", accion, sizeof(accion)) &&
+        extraer_texto_json(cuerpo, "destino", destino, sizeof(destino))) {
+        if (strcmp(accion, "INICIAR_RIEGO") == 0) {
+            opcion = 1;
+        } else if (strcmp(accion, "BLOQUEAR") == 0) {
+            opcion = 2;
+        } else if (strcmp(accion, "ACTIVAR") == 0) {
+            opcion = 3;
+        }
+    }
+    if (strcasecmp(destino, "TODAS") == 0) {
+        snprintf(destino, sizeof(destino), "TODAS");
+    }
+    if (opcion == 0 || (strcmp(destino, "TODAS") != 0 && !id_valido(destino))) {
+        responder_json(cli, 400, NULL, "{\"error\":\"La orden necesita accion (INICIAR_RIEGO, BLOQUEAR o ACTIVAR) y destino (ID de la estación o TODAS)\"}");
+        return;
+    }
+    int total = 0;
+    int aplicadas = aplicar_orden_central(opcion, destino, "PANEL", ip, &total);
+    printf("[PANEL WEB] Orden %s para %s desde %s: aplicada en %d de %d estaciones.\n", accion, destino, ip, aplicadas, total);
+    if (aplicadas < 0) {
+        responder_json(cli, 500, NULL, "{\"error\":\"Error en la base de datos\"}");
+    } else if (total == 0) {
+        responder_json(cli, 404, NULL, "{\"error\":\"La estación no existe\"}");
+    } else {
+        int codigo = 200;
+        const char *aviso = "";
+        if (aplicadas == 0) {
+            codigo = 409; // existe, pero su estado no permite la orden (por ejemplo, regar una estación ocupada)
+            aviso = ",\"error\":\"No se ha aplicado: el estado de la estación no lo permite\"";
+        }
+        char json[512];
+        snprintf(json, sizeof(json), "{\"accion\":\"%s\",\"destino\":\"%s\",\"aplicadas\":%d,\"total\":%d%s}",
+                 accion, destino, aplicadas, total, aviso);
+        responder_json(cli, codigo, NULL, json);
+    }
+}
+
 // responde a una petición HTTP del panel web
 void *atender_cliente_http(void *arg) {
     int cli = *(int *)arg;
     free(arg);
-    char req[1024];
-    int n = read(cli, req, sizeof(req) - 1);
+    char req[8192];
+    size_t fin_cabeceras = 0;
+    struct timeval espera = {5, 0}; // si el navegador no acaba de enviar la petición en 5 s, se cierra
+    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &espera, sizeof(espera));
+    int n = leer_peticion_http(cli, req, sizeof(req), &fin_cabeceras);
+    if (n == -2) {
+        responder_json(cli, 413, NULL, "{\"error\":\"La petición es demasiado grande\"}");
+    }
     if (n > 0) {
-        req[n] = '\0';
-        if (strncmp(req, "GET /api/status", 15) == 0) {
+        char metodo[8] = "";
+        char ruta[256] = "";
+        sscanf(req, "%7s %255s", metodo, ruta);
+        ruta[strcspn(ruta, "?")] = '\0';
+        if (strcmp(ruta, "/api/ordenes") == 0) {
+            if (strcmp(metodo, "POST") == 0) {
+                char ip[64];
+                ip_cliente_http(cli, req, fin_cabeceras, ip, sizeof(ip));
+                atender_orden_panel(cli, req, fin_cabeceras, ip);
+            } else {
+                responder_json(cli, 405, "Allow: POST\r\n", "{\"error\":\"Las órdenes se envían con POST\"}");
+            }
+        } else if (strncmp(req, "GET /api/status", 15) == 0) {
             char json[8192];
             char ult_pet[256];
             leer_ultima_peticion(ult_pet, sizeof(ult_pet));
@@ -1283,6 +1591,10 @@ void *hilo_http_panel(void *arg) {
     }
     listen(s_http, 32);
     printf("[PANEL WEB] Escuchando en http://0.0.0.0:%d\n", puerto_http);
+    const char *clave_panel = getenv("CLAVE_PANEL");
+    if (clave_panel == NULL || clave_panel[0] == '\0') {
+        printf("[PANEL WEB] Aviso: falta CLAVE_PANEL, el panel no aceptará órdenes (el menú de consola sí).\n");
+    }
     while (1) {
         tam_cli = sizeof(dir_cli);
         int cli = accept(s_http, (struct sockaddr *)&dir_cli, &tam_cli);
@@ -1366,6 +1678,7 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, finalizar);
     signal(SIGCHLD, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); // si el navegador corta antes de recibir la respuesta, write falla en vez de cerrar Central
 
     sqlite3 *db_init = NULL;
     if (sqlite3_open("db_data/water_management.db", &db_init) != SQLITE_OK) {
