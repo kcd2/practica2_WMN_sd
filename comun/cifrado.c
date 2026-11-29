@@ -124,3 +124,7 @@ int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const c
     OPENSSL_cleanse(texto, sizeof(texto)); // no dejamos el texto en claro en memoria
     return resultado;
 }
+
+void clave_de_prueba(unsigned char clave[CLAVE_BYTES]) {
+    memcpy(clave, "clave-de-prueba-WaterManagement!", CLAVE_BYTES); // 32 bytes justos
+}

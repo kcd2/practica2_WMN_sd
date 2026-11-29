@@ -133,11 +133,12 @@
     .command { margin-bottom: 16px; }
     .command-body { padding: 16px 20px 18px; }
     .command-note { margin: 2px 0 0; color: var(--suave); font-size: 14px; }
-    .command-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr) auto; align-items: end; gap: 12px; margin-top: 14px; }
+    .command-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(90px, .55fr) minmax(0, 1fr) auto; align-items: end; gap: 12px; margin-top: 14px; }
     .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
     .field-label { color: var(--suave); font-size: 13px; font-weight: 600; }
     .control { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--linea); border-radius: 9px; background: var(--superficie); color: var(--tinta); font: inherit; font-size: 14px; }
     .control:hover { border-color: var(--suave); }
+    .control:disabled { opacity: .5; cursor: not-allowed; }
     .control:focus-visible, .button:focus-visible { outline: 2px solid var(--agua); outline-offset: 2px; }
     .button { height: 38px; padding: 0 18px; border: 0; border-radius: 9px; background: var(--agua); color: var(--superficie); font: inherit; font-size: 14px; font-weight: 650; white-space: nowrap; cursor: pointer; }
     .button:hover { filter: brightness(1.08); }
@@ -162,6 +163,7 @@
     .station-id { color: var(--tinta); font-weight: 650; }
     .unit { margin-left: 4px; color: var(--suave); font-size: 12px; }
     .muted-value { color: var(--suave); }
+    .weather-note { display: block; margin-top: 2px; color: var(--fuera); font-size: 13px; font-weight: 600; }
     .table-message { padding: 28px 20px; color: var(--suave); text-align: center; }
     .footnote { margin: 0; padding: 12px 20px; border-top: 1px solid var(--linea); color: var(--suave); font-size: 13px; }
 
@@ -300,6 +302,10 @@
             <select id="commandTarget" class="control">
               <option value="TODAS">Todas las estaciones</option>
             </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Segundos</span>
+            <input id="commandSeconds" class="control" type="number" min="1" max="86400" step="1" inputmode="numeric">
           </label>
           <label class="field">
             <span class="field-label">Clave de Central</span>
@@ -445,6 +451,23 @@
       setText(document.getElementById('stationCount'), total);
     }
 
+    // texto de la alerta de clima de una estación, o '' si no tiene.
+    function weatherText(station, status) {
+      const alert = station.alerta;
+      if (!alert || typeof alert !== 'object') {
+        return '';
+      }
+      let text = `Alerta de clima: ${String(alert.motivo ?? '').toLowerCase()} en ${alert.ciudad ?? '—'}`;
+      const temperature = alert.temperatura;
+      if (temperature !== null && temperature !== undefined && Number.isFinite(Number(temperature))) {
+        text += ` (${formatNumber(temperature)} ºC)`;
+      }
+      if (status === 'REGANDO') {
+        text += '. Al terminar el riego quedará fuera de servicio';
+      }
+      return text;
+    }
+
     // construye las filas de la tabla con las estaciones recibidas
     function renderStations(stations) {
       const body = document.getElementById('stationsBody');
@@ -497,9 +520,14 @@
           flow = `${formatNumber(flowValue)}<span class="unit">L/min</span>`;
           volume = `${formatNumber(volumeValue)}<span class="unit">L</span>`;
         }
+        let weather = '';
+        const weatherMessage = weatherText(station, status);
+        if (weatherMessage) {
+          weather = `<span class="weather-note">${escapeHtml(weatherMessage)}</span>`;
+        }
         return `<tr${rowAttributes}>
           <td class="cell-id" data-label="Estación"><span class="station-id">${escapeHtml(id)}</span></td>
-          <td class="cell-location" data-label="Ubicación">${escapeHtml(station.ubicacion ?? station.location ?? '—')}</td>
+          <td class="cell-location" data-label="Ubicación">${escapeHtml(station.ubicacion ?? station.location ?? '—')}${weather}</td>
           <td class="cell-status" data-label="Estado"><span class="badge ${status}">${statusLabels[status]}</span></td>
           <td class="cell-flow num" data-label="Caudal">${flow}</td>
           <td class="cell-volume num" data-label="Volumen">${volume}</td>
@@ -543,11 +571,14 @@
 
     // texto cuando Central ha aplicado la orden.
     function commandSuccessText(action, target, data) {
+      if (target === 'TODAS' && action === 'INICIAR_RIEGO') {
+        return `Iniciar riego de ${data.segundos} s: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
+      }
       if (target === 'TODAS') {
         return `${actionNames[action]}: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
       }
       if (action === 'INICIAR_RIEGO') {
-        return `Riego iniciado en ${target}.`;
+        return `Riego de ${data.segundos} s iniciado en ${target}.`;
       }
       if (action === 'BLOQUEAR') {
         return `${target} bloqueada: queda fuera de servicio.`;
@@ -561,10 +592,10 @@
         return 'Ninguna estación estaba en un estado que permita esa orden.';
       }
       if (action === 'INICIAR_RIEGO') {
-        return `${target} no puede regar ahora: tiene que estar disponible.`;
+        return `${target} no puede regar ahora: tiene que estar disponible y sin alerta de clima.`;
       }
       if (action === 'ACTIVAR') {
-        return `${target} no está fuera de servicio, así que no hace falta activarla.`;
+        return `${target} no se puede activar: no está fuera de servicio o tiene una alerta de clima.`;
       }
       return `Central no ha podido aplicar la orden en ${target}.`;
     }
@@ -586,13 +617,25 @@
         keyInput.focus();
         return;
       }
+      const order = { accion: action, destino: target };
+      if (action === 'INICIAR_RIEGO') {
+        // el riego dura lo que se pida aquí, igual que cuando lo pide un operario
+        const secondsInput = document.getElementById('commandSeconds');
+        const seconds = Number(secondsInput.value);
+        if (!/^\d+$/.test(secondsInput.value) || seconds < 1 || seconds > 86400) {
+          showCommandResult('Escribe cuántos segundos dura el riego (un número entero entre 1 y 86400).', 'error');
+          secondsInput.focus();
+          return;
+        }
+        order.segundos = seconds;
+      }
       button.disabled = true;
       showCommandResult('Enviando la orden a Central…', 'pending');
       try {
         const response = await fetch('/api/ordenes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-API-Key': keyInput.value },
-          body: JSON.stringify({ accion: action, destino: target }),
+          body: JSON.stringify(order),
           cache: 'no-store',
           signal: AbortSignal.timeout?.(5000)
         });
@@ -660,7 +703,14 @@
       }
     }
 
+    // los segundos solo hacen falta para iniciar un riego.
+    function updateSecondsField() {
+      document.getElementById('commandSeconds').disabled = document.getElementById('commandAction').value !== 'INICIAR_RIEGO';
+    }
+
     document.getElementById('commandForm').addEventListener('submit', sendCommand);
+    document.getElementById('commandAction').addEventListener('change', updateSecondsField);
+    updateSecondsField();
     window.setInterval(updateFreshness, 1000);
     actualizarPanel();
   </script>

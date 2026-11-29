@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <curl/curl.h>
+#include "../comun/cifrado.h"
 
 char *servidor_ip;
 char *servidor_puerto;
@@ -31,6 +32,7 @@ int engine_conectado = 0;
 int en_fuga = 0;        // 0 = DISPONIBLE, 1 = FUGA
 int comando_engine = 0; // 0 = PING normal, 1 = DETENER_FUGA, 2 = RESTABLECER
 int central_conectada = 0;
+unsigned char clave_estacion[CLAVE_BYTES]; // clave con la que se cifra lo que se habla con Central (#26)
 pthread_mutex_t mutex_estado_monitor = PTHREAD_MUTEX_INITIALIZER;
 
 // cierra los sockets del Monitor cuando termina el proceso
@@ -54,6 +56,25 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
     int s;
     int n, enviados, recibidos;
     int es_latido = strncmp(mensaje, "LATIDO#", 7) == 0;
+    // #26: todo lo que va a Central sale cifrado con la clave de la estación (ENC#<id>#<base64>), menos el
+    // REGISTRO, que es la autenticación (con la #21 será el reto-respuesta)
+    int cifrada = strncmp(mensaje, "REGISTRO#", 9) != 0;
+    char trama[2048];
+    const char *a_enviar = mensaje;
+    if (cifrada) {
+        char texto[1024];
+        char datos[1600];
+        snprintf(texto, sizeof(texto), "%s", mensaje);
+        texto[strcspn(texto, "\r\n")] = '\0';
+        if (cifrar(clave_estacion, id_estacion, texto, datos, sizeof(datos)) < 0) {
+            if (!es_latido) {
+                fprintf(stderr, "[MONITOR] No se pudo cifrar la trama para WM_Central\n");
+            }
+            return -1;
+        }
+        snprintf(trama, sizeof(trama), "ENC#%s#%s\n", id_estacion, datos);
+        a_enviar = trama;
+    }
 
     // abrimos el socket
     s = socket(AF_INET, SOCK_STREAM, 0);
@@ -108,8 +129,8 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
     }
 
     // enviar mensaje
-    n = strlen(mensaje);
-    enviados = write(s, mensaje, n);
+    n = strlen(a_enviar);
+    enviados = write(s, a_enviar, n);
     if (enviados == -1 || enviados < n)
     {
         if (!es_latido) {
@@ -121,7 +142,9 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
         close(s);
         return -1;
     }
-    if (!es_latido) {
+    if (!es_latido && cifrada) {
+        printf("[MONITOR] Trama enviada a Central (cifrada): %s", mensaje);
+    } else if (!es_latido) {
         printf("[MONITOR] Trama enviada a Central: %s", mensaje);
     }
 
@@ -141,6 +164,26 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
         return -1;
     }
     respuesta[recibidos] = '\0';
+    if (cifrada) {
+        // la respuesta también llega cifrada con nuestra clave; si no se puede descifrar, no nos fiamos de ella
+        char prefijo[160];
+        char claro[512];
+        snprintf(prefijo, sizeof(prefijo), "ENC#%s#", id_estacion);
+        respuesta[strcspn(respuesta, "\r\n")] = '\0';
+        size_t largo_prefijo = strlen(prefijo);
+        if (strncmp(respuesta, prefijo, largo_prefijo) != 0 ||
+            descifrar(clave_estacion, id_estacion, respuesta + largo_prefijo, claro, sizeof(claro)) < 0) {
+            if (!es_latido) {
+                fprintf(stderr, "[MONITOR] Respuesta de WM_Central no valida o sin cifrar: %s\n", respuesta);
+            }
+            pthread_mutex_lock(&mutex_estado_monitor);
+            central_conectada = 0;
+            pthread_mutex_unlock(&mutex_estado_monitor);
+            close(s);
+            return -1;
+        }
+        snprintf(respuesta, tam_respuesta, "%s", claro);
+    }
     if (!es_latido) {
         printf("[MONITOR] Respuesta de WM_Central: %s\n", respuesta);
     }
@@ -537,6 +580,8 @@ int main(int argc, char *argv[])
     }
     ca_registry = getenv("REGISTRY_CA");
     snprintf(ruta_credencial, sizeof(ruta_credencial), "ws_data/%s_credencial.txt", id_estacion);
+
+    clave_de_prueba(clave_estacion); // #21: la clave llegará de Central al autenticarse; de momento, la de prueba
 
     snprintf(mensaje, sizeof(mensaje), "REGISTRO#%s#%s\n", id_estacion, ubicacion);
     printf("Intentando registrar [%s - %s] en %s:%s...\n", id_estacion, ubicacion, servidor_ip, servidor_puerto);

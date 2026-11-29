@@ -39,13 +39,20 @@ Es el núcleo del sistema. Atiende a los Monitor por sockets TCP (un proceso hij
 
 Menú de Central:
 
-1. Iniciar riego manualmente en una estación.
+1. Iniciar riego manualmente en una estación (pide también cuántos segundos dura).
 2. Bloquear una estación (pasa a `FUERA_SERVICIO` y se detiene el riego en curso).
 3. Activar una estación bloqueada.
 
 En las tres opciones se puede indicar el ID de una estación o `TODAS`.
 
 Las mismas órdenes se pueden dar desde el panel web (apartado *Mando de Central*). Es la forma de usarlas cuando Central está en Railway, porque allí el contenedor no tiene teclado y el menú de consola se desactiva.
+
+Alertas de clima: WM_W las crea y las cancela con API_Central (tabla `alertas`), y Central las revisa cada segundo:
+
+- Una estación disponible con alerta pasa a `FUERA_SERVICIO` y su Engine recibe `ALERTA_CLIMA`.
+- Si está regando, el riego termina con normalidad (el operario recibe su resumen) y después queda `FUERA_SERVICIO`.
+- Mientras dura la alerta no se autoriza ningún riego en esa estación (el operario recibe `DENEGADO`) ni se puede activar.
+- Al cancelarse la alerta, vuelven a `DISPONIBLE` solo las estaciones que paró el clima, y su Engine recibe `ACTIVAR_ESTACION`. Una fuga o un bloqueo hecho a mano se respetan.
 
 ### WM_WS_M (Monitor)
 
@@ -59,18 +66,18 @@ Menú del Monitor: notificar una avería manualmente o notificar que la estació
 
 ### WM_WS_E (Engine)
 
-Recibe las órdenes de Central por Kafka y simula el riego: cada segundo calcula el caudal, acumula el volumen y publica la telemetría. Un riego dura como máximo 300 segundos y termina antes si hay una fuga o una orden de parada. Al terminar publica un resumen (`FIN_RIEGO`) con el volumen, la duración y la causa (`NORMAL`, `FUGA`, `DETENIDO` o `ENGINE_DESCONECTADO`).
+Recibe las órdenes de Central por Kafka y simula el riego: cada segundo calcula el caudal, acumula el volumen y publica la telemetría. Un riego dura los segundos que indique quien lo pide (el operario, que los pasa como parámetro al arrancar su FO; Central desde su menú o el panel, o la propia estación desde su menú) y termina antes si hay una fuga o una orden de parada. Al terminar publica un resumen (`FIN_RIEGO`) con el volumen, la duración y la causa (`NORMAL`, `FUGA`, `DETENIDO` o `ENGINE_DESCONECTADO`).
 
 Menú del Engine:
 
 1. Provocar una fuga (el Monitor la detecta en la siguiente comprobación).
 2. Reparar la fuga.
-3. Iniciar un riego manualmente desde la estación.
+3. Iniciar un riego manualmente desde la estación (pide los segundos que dura).
 4. Finalizar el riego en curso.
 
 ### WM_FO (operario)
 
-Tiene dos modos:
+Recibe como parámetro los segundos que dura cada riego que pide; esa duración viaja en la petición hasta el Engine. Tiene dos modos:
 
 - **Automático**: si recibe un fichero de rutinas, pide riego en cada estación del fichero, una detrás de otra, esperando 4 segundos entre un servicio y el siguiente.
 - **Manual**: sin fichero, se escribe el ID de una estación para pedir riego, `listar` para ver las estaciones disponibles o `salir`.
@@ -87,18 +94,20 @@ Central sirve `dashboard/index.html` en el puerto HTTP. La página consulta `GET
   "ultima_peticion": "Operario OP-01 solicitó WS-01 -> AUTORIZADO",
   "stations": [
     { "id": "WS-01", "ubicacion": "Parque Principal", "estado": "REGANDO",
-      "caudal": 330.0, "volumen": 27.5, "operario": "OP-01" }
+      "caudal": 330.0, "volumen": 27.5, "operario": "OP-01", "alerta": null }
   ]
 }
 ```
 
+Si la estación tiene una alerta de clima, `alerta` trae `motivo`, `ciudad` y `temperatura`, y el panel la muestra debajo de la ubicación.
+
 Desde el apartado *Mando de Central* del panel se envían las órdenes con `POST /api/ordenes`:
 
 ```json
-{ "accion": "BLOQUEAR", "destino": "WS-01" }
+{ "accion": "INICIAR_RIEGO", "destino": "WS-01", "segundos": 120 }
 ```
 
-`accion` puede ser `INICIAR_RIEGO`, `BLOQUEAR` o `ACTIVAR`, y `destino` es el ID de una estación o `TODAS`. Central ejecuta la misma función que el menú de consola (`ejecutar_orden_central`). La petición tiene que llevar en la cabecera `X-API-Key` la clave del panel, que Central compara con su variable de entorno `CLAVE_PANEL`; si la variable no está definida, el panel no acepta órdenes.
+`accion` puede ser `INICIAR_RIEGO`, `BLOQUEAR` o `ACTIVAR`, y `destino` es el ID de una estación o `TODAS`. Para iniciar un riego también hay que indicar `segundos` (un entero entre 1 y 86400). Central ejecuta la misma función que el menú de consola (`ejecutar_orden_central`). La petición tiene que llevar en la cabecera `X-API-Key` la clave del panel, que Central compara con su variable de entorno `CLAVE_PANEL`; si la variable no está definida, el panel no acepta órdenes.
 
 | Código | Cuándo |
 |---|---|
@@ -106,7 +115,7 @@ Desde el apartado *Mando de Central* del panel se envían las órdenes con `POST
 | `400` | Falta `accion` o `destino`, o no son válidos |
 | `401` | Falta la clave o no es correcta |
 | `404` | La estación no existe |
-| `409` | La estación existe, pero su estado no permite la orden (por ejemplo, regar en una que no está disponible) |
+| `409` | La estación existe, pero su estado no permite la orden (por ejemplo, regar en una que no está disponible o que tiene una alerta de clima) |
 
 Cada orden queda en la auditoría: quién (`CENTRAL` con `PANEL` o `MENU`), desde qué IP, qué acción y en qué estación. También se anotan los intentos con una clave incorrecta.
 
@@ -118,7 +127,7 @@ Cada orden queda en la auditoría: quién (`CENTRAL` con `PANEL` o `MENU`), desd
 | `DISPONIBLE` | Conectada y lista para regar |
 | `REGANDO` | Tiene un riego en curso |
 | `FUGA` | El Monitor ha informado de una avería o el Engine se ha desconectado |
-| `FUERA_SERVICIO` | Bloqueada desde el menú de Central |
+| `FUERA_SERVICIO` | Bloqueada desde el menú o el panel de Central, o por una alerta de clima |
 
 Cuando una estación se desconecta, Central guarda el estado que tenía para restaurarlo cuando vuelvan a llegar latidos.
 
@@ -145,22 +154,24 @@ Monitor → Central (Central contesta `STATUS#OK#...` o `STATUS#ERROR#...`):
 | `AVERIA#<id>#FUGA` / `AVERIA#<id>#ENGINE_DESCONECTADO` | Avería detectada |
 | `REPARADO#<id>` | La estación vuelve a estar bien |
 
+Salvo el `REGISTRO`, que es la autenticación de la estación, todos estos mensajes y las respuestas de Central viajan cifrados con AES-256-GCM: `ENC#<id>#<base64(IV + mensaje cifrado + etiqueta)>`. El ID va en claro para que Central sepa con qué clave descifrar, pero también está protegido por la etiqueta. Central rechaza, sin tocar el estado de la estación, lo que llega sin cifrar, lo que no se puede descifrar (clave incorrecta o mensaje modificado) y un mensaje que habla en nombre de otra estación, y lo anota en la auditoría con la IP. De momento todas las estaciones usan una clave de prueba (`clave_de_prueba()` en `comun/cifrado.c`); cuando esté la autenticación, cada estación recibirá la suya.
+
 Monitor ↔ Engine (socket local): el Monitor envía `PING`, `DETENER_FUGA` o `RESTABLECER` seguido de `#CENTRAL_OK` o `#CENTRAL_KO`, y el Engine responde `OK` o `KO`.
 
 ### Mensajes por Kafka
 
 | Topic | Mensaje | Emisor |
 |---|---|---|
-| `wm_peticiones` | `<op>#<ws>` (petición de riego), `<op>#LISTAR` | FO |
+| `wm_peticiones` | `<op>#<ws>#<segundos>` (petición de riego), `<op>#LISTAR` | FO |
 | `wm_peticiones` | `TELEMETRIA#<ws>#<caudal>#<volumen>`, `FIN_RIEGO#<ws>#<volumen>#<segundos>#<causa>`, `<ws>#INICIO_RIEGO#MANUAL_WS` | Engine |
-| `wm_ordenes_ws` | `<ws>#INICIAR_RIEGO#<op>`, `<ws>#FUERA_SERVICIO#DETENER_RIEGO`, `<ws>#ACTIVAR_ESTACION` | Central |
+| `wm_ordenes_ws` | `<ws>#INICIAR_RIEGO#<op>#<segundos>`, `<ws>#FUERA_SERVICIO#DETENER_RIEGO`, `<ws>#ACTIVAR_ESTACION`, `<ws>#ALERTA_CLIMA` | Central |
 | `wm_respuestas_fo` | `<op>#<ws>#AUTORIZADO`, `DENEGADO`, `ERROR_NO_EXISTE`, `ERROR_OPERARIO`, `ERROR_AVERIA`, `TELEMETRIA`, `FIN_RIEGO`, `LISTA` y `LISTA_FIN` | Central |
 
 ## Tiempos principales
 
 - Latido del Monitor: cada 1 s. Central marca la estación como `DESCONECTADA` tras 15 s sin latidos.
 - Al arrancar, el Monitor espera 10 s a que el Engine se reconecte antes de informar de una avería.
-- Riego: máximo 300 s, con telemetría cada segundo.
+- Riego: los segundos que indique quien lo pide (en Compose, 300 s), con telemetría cada segundo.
 - FO automático: 4 s entre servicios. El FO espera 15 s la respuesta de Central (120 s si la estación ha tenido una avería durante el riego).
 - Si un FO, Engine o Central se cierra sin avisar, Kafka libera su grupo de consumo a los 6 s y la siguiente instancia vuelve a recibir mensajes.
 
@@ -192,7 +203,7 @@ El escenario se detiene con:
 docker compose down
 ```
 
-La configuración actual de Compose incluye cuatro pares Monitor/Engine (`WS-01`, `WS-02`, `WS-03` y `WS-08`) y dos procesos FO (`OP-01` y `OP-02`). La base de datos de Central se conserva en `db_data/`; FO y Engine usan volúmenes independientes para sus datos locales. `OP-01` arranca en modo automático con `rutinas.txt` y `OP-02` en modo manual. Para empezar de cero también con los datos locales de FO y Engine se puede usar `docker compose down -v`.
+La configuración actual de Compose incluye cuatro pares Monitor/Engine (`WS-01`, `WS-02`, `WS-03` y `WS-08`) y dos procesos FO (`OP-01` y `OP-02`). La base de datos de Central se conserva en `db_data/`; FO y Engine usan volúmenes independientes para sus datos locales. `OP-01` arranca en modo automático con `rutinas.txt` y `OP-02` en modo manual, los dos con riegos de 300 s. Para empezar de cero también con los datos locales de FO y Engine se puede usar `docker compose down -v`.
 
 ## Configuración
 
@@ -203,17 +214,17 @@ Los ejecutables reciben sus direcciones y puertos mediante argumentos:
 - Central: `central_app <puerto_tcp> <broker:puerto> [puerto_http]`. Si no se indica el puerto HTTP usa el 8081, o la variable `PORT` si existe (útil en Railway).
 - Monitor: `WM_WS_M <host_central> <puerto_central> <puerto_local_engine> <id_ws> <ubicación>`.
 - Engine: `WM_WS_E <broker:puerto> <host_monitor> <puerto_monitor> <id_ws>`.
-- FO: `fo_app <broker:puerto> <id_operario> [fichero_rutinas]`.
+- FO: `fo_app <broker:puerto> <id_operario> <segundos_riego> [fichero_rutinas]`.
 
 Los nombres `broker`, `central` y los nombres de servicio de Compose resuelven dentro de la red Docker local. Para ejecutar componentes en equipos distintos, cada proceso necesita recibir la dirección de red alcanzable del servicio correspondiente.
 
 ## Compilación sin Docker
 
-En Ubuntu hacen falta `gcc`, `librdkafka-dev`, `libsqlite3-dev` y `libssl-dev`:
+En Ubuntu hacen falta `gcc`, `librdkafka-dev`, `libsqlite3-dev`, `libssl-dev` y `libcurl4-openssl-dev`:
 
 ```bash
 gcc -o central_app WM_Central/WM_Central.c comun/cifrado.c -lsqlite3 -lrdkafka -lpthread -lcrypto
-gcc -o WM_WS_M WM_WS/WM_WS_M.c -lpthread
+gcc -o WM_WS_M WM_WS/WM_WS_M.c comun/cifrado.c -lpthread -lcurl -lcrypto
 gcc -o WM_WS_E WM_WS/WM_WS_E.c -lrdkafka -lpthread
 gcc -o fo_app WM_FO/WM_FO.c -lrdkafka
 ```
@@ -244,7 +255,11 @@ Más en detalle:
 | Parar el contenedor de un Monitor | A los 15 s la estación aparece `DESCONECTADA`; el riego en curso no se interrumpe |
 | Parar Central | Los Engine no aceptan riegos nuevos y el FO avisa de que no puede conectar; al volver Central se recupera el estado |
 | Bloquear y activar desde el menú de Central o desde el panel | La estación pasa a `FUERA_SERVICIO` y vuelve a `DISPONIBLE` |
+| Arrancar un FO con otros segundos (por ejemplo `fo_app ... OP-02 20`) | Sus riegos terminan a los 20 s con causa `NORMAL`, sin recompilar nada |
 | Orden desde el panel sin clave o con una clave incorrecta | Central responde `401` y lo anota en la auditoría |
+| Latido sin cifrar o con el mensaje cifrado modificado (por ejemplo con `nc`) | Central lo rechaza, la estación no cambia y queda en la auditoría |
+| Alerta de clima (`POST /api/alertas/<ws>` en API_Central) con la estación parada | Pasa a `FUERA_SERVICIO`; si regaba, el riego termina con normalidad y después queda `FUERA_SERVICIO` |
+| Cancelar la alerta (`DELETE /api/alertas/<ws>`) | Vuelve a `DISPONIBLE`, salvo si tiene una fuga o se bloqueó a mano |
 
 ## Ejecución en equipos distintos
 
@@ -262,7 +277,7 @@ Cada estación es un par Monitor/Engine en la misma red Docker; el FO conserva s
 docker network create wm_red
 docker run -it --name wsm1 --network wm_red wm_ws_m ./WM_WS_M <host_central> <puerto_central> 5000 WS-01 "Parque Principal"
 docker run -it --name wse1 --network wm_red -v wse1_data:/app/engine_data wm_ws_e ./WM_WS_E <host_kafka:puerto> wsm1 5000 WS-01
-docker run -it --name fo1 -v fo1_data:/app/fo_data wm_fo ./fo_app <host_kafka:puerto> OP-01
+docker run -it --name fo1 -v fo1_data:/app/fo_data wm_fo ./fo_app <host_kafka:puerto> OP-01 300
 ```
 
 Para lanzar más estaciones en el mismo equipo basta con repetir el par cambiando el nombre de los contenedores, el puerto local y el ID (por ejemplo `wsm2`, `wse2`, `5001` y `WS-02`). Los ID tienen que estar en `config/estaciones.txt` de Central.

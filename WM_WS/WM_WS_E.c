@@ -409,12 +409,53 @@ void *hilo_conexion_monitor(void *arg)
 }
 
 
+// lo que necesita el hilo de un riego: si lo pidió la propia estación y cuántos segundos dura como mucho
+struct datos_riego {
+    int manual;
+    int segundos;
+};
+
+// segundos de riego escritos como texto (en la orden o en el menú): un entero entre 1 y 86400. 0 si no es válido
+int segundos_validos(const char *texto)
+{
+    char *fin = NULL;
+    if (texto == NULL) {
+        return 0;
+    }
+    long valor = strtol(texto, &fin, 10);
+    if (fin == texto) {
+        return 0;
+    }
+    while (*fin == ' ' || *fin == '\r' || *fin == '\n') {
+        fin++;
+    }
+    if (*fin != '\0' || valor < 1 || valor > 86400) {
+        return 0;
+    }
+    return (int)valor;
+}
+
+// saca los segundos de una orden de riego: WS-01#INICIAR_RIEGO#OP-01#120 (el cuarto campo)
+int segundos_de_orden(const char *payload)
+{
+    char copia[512];
+    char *resto = NULL;
+    snprintf(copia, sizeof(copia), "%s", payload);
+    strtok_r(copia, "#", &resto); // estación
+    strtok_r(NULL, "#", &resto);  // INICIAR_RIEGO
+    strtok_r(NULL, "#", &resto);  // quién lo pide (operario o CENTRAL)
+    return segundos_validos(strtok_r(NULL, "#", &resto));
+}
+
 // Simula el suministro, envía telemetría y guarda el resultado.
 void *hilo_ciclo_riego(void *arg)
 {
     int es_manual = 0;
+    int limite = 0; // duración que ha pedido quien inició el riego
     if (arg != NULL) {
-        es_manual = *((int *)arg);
+        struct datos_riego *datos = (struct datos_riego *)arg;
+        es_manual = datos->manual;
+        limite = datos->segundos;
         free(arg);
     }
     int rechazo = 0;
@@ -491,7 +532,7 @@ void *hilo_ciclo_riego(void *arg)
     printf("[ENGINE %s] >>> ABRIENDO ELECTROVÁLVULA - INICIANDO RIEGO <<<\n", id_estacion);
     printf("======================================================\n");
 
-    while (segundos < 300) { // cada vuelta es 1 s: simulo caudal, sumo volumen y mando telemetría; el límite de 300 s es el tiempo máximo del riego
+    while (segundos < limite) { // cada vuelta es 1 s: simulo caudal, sumo volumen y mando telemetría; el límite lo fija quien pide el riego
         int fuga_actual;
         int parada_actual;
         pthread_mutex_lock(&mutex_estado_engine);
@@ -508,8 +549,8 @@ void *hilo_ciclo_riego(void *arg)
         double caudal_lpm = caudal_lps * 60.0;
         volumen_total += caudal_lps;
 
-        printf("[ENGINE %s] Regando... %02ds/300s | Caudal: %.2f L/min | Volumen: %.2f L\n",
-               id_estacion, segundos, caudal_lpm, volumen_total);
+        printf("[ENGINE %s] Regando... %02ds/%ds | Caudal: %.2f L/min | Volumen: %.2f L\n",
+               id_estacion, segundos, limite, caudal_lpm, volumen_total);
 
         char payload_tel[256];
         snprintf(payload_tel, sizeof(payload_tel), "TELEMETRIA#%s#%.2f#%.2f", id_estacion, caudal_lpm, volumen_total);// la telemetría no va directa a Kafka, pasa por la cola local y la publica el hilo publicador
@@ -577,8 +618,8 @@ void *hilo_ciclo_riego(void *arg)
     return NULL;
 }
 
-// comprueba si se puede regar y arranca el hilo del ciclo
-void lanzar_riego_async(int manual)
+// comprueba si se puede regar y arranca el hilo del ciclo con la duración pedida
+void lanzar_riego_async(int manual, int segundos)
 {
     int riego_actual;
     int monitor_actual;
@@ -605,14 +646,15 @@ void lanzar_riego_async(int manual)
         printf("[ENGINE] No se puede iniciar el riego: WM_Central no esta disponible.\n");
         return;
     }
-    int *parametro_manual = malloc(sizeof(int));
-    if (parametro_manual == NULL) {
+    struct datos_riego *datos = malloc(sizeof(struct datos_riego));
+    if (datos == NULL) {
         return;
     }
-    *parametro_manual = manual;
+    datos->manual = manual;
+    datos->segundos = segundos;
     pthread_t th_riego;
-    if (pthread_create(&th_riego, NULL, hilo_ciclo_riego, parametro_manual) != 0) {
-        free(parametro_manual);
+    if (pthread_create(&th_riego, NULL, hilo_ciclo_riego, datos) != 0) {
+        free(datos);
         return;
     }
     pthread_detach(th_riego);
@@ -663,6 +705,7 @@ void *hilo_consumidor_kafka(void *arg)
                 if (strstr(payload, "INICIAR_RIEGO") != NULL)
                 {
                     printf("[ENGINE] Orden de Kafka recibida: %s\n", payload);
+                    int segundos_orden = segundos_de_orden(payload); // duración que pidió el operario (o Central)
                     int particion_guardada = -1;
                     long long offset_guardado = -1;
                     char estado_guardado[32];
@@ -672,6 +715,8 @@ void *hilo_consumidor_kafka(void *arg)
                                             (long long)msg->offset <= offset_guardado;
                     if (es_orden_repetida) {
                         printf("[ENGINE] Orden Kafka ya procesada; no se inicia otro riego.\n");
+                    } else if (segundos_orden == 0) {
+                        printf("[ENGINE] La orden no trae una duracion de riego valida; no se inicia el riego.\n");
                     } else {
                         int riego_guardado = 0;
                         while (!riego_guardado) {
@@ -702,7 +747,7 @@ void *hilo_consumidor_kafka(void *arg)
                                 particion_orden_engine = msg->partition;
                                 offset_orden_engine = (long long)msg->offset;
                                 pthread_mutex_unlock(&mutex_outbox_engine);
-                                lanzar_riego_async(0);
+                                lanzar_riego_async(0, segundos_orden);
                             }
                             sleep(1);
                         }
@@ -718,6 +763,19 @@ void *hilo_consumidor_kafka(void *arg)
                     abortar_riego = 1;
                     pthread_mutex_unlock(&mutex_estado_engine);
                     printf("[ENGINE] Estación marcada FUERA_SERVICIO por Central.\n");
+                }
+                if (strstr(payload, "ALERTA_CLIMA") != NULL) // alerta de clima (#34): no corta el riego en curso, pero cuando acabe no se admite otro
+                {
+                    int riego_actual;
+                    pthread_mutex_lock(&mutex_estado_engine);
+                    fuera_servicio = 1;
+                    riego_actual = regando;
+                    pthread_mutex_unlock(&mutex_estado_engine);
+                    if (riego_actual) {
+                        printf("[ENGINE] Alerta de clima: el riego en curso termina con normalidad y después la estación queda fuera de servicio.\n");
+                    } else {
+                        printf("[ENGINE] Alerta de clima: estación fuera de servicio.\n");
+                    }
                 }
                 if (strstr(payload, "ACTIVAR_ESTACION") != NULL)
                 {
@@ -847,7 +905,18 @@ int main(int argc, char *argv[])
         }
         else if (op == 3)
         {
-            lanzar_riego_async(1);
+            // riego pedido desde la propia estación: también dura lo que diga quien lo pide
+            char texto_segundos[32];
+            printf("Segundos de riego: ");
+            if (fgets(texto_segundos, sizeof(texto_segundos), stdin) == NULL) {
+                continue;
+            }
+            int segundos_riego = segundos_validos(texto_segundos);
+            if (segundos_riego == 0) {
+                printf("[ENGINE] Los segundos tienen que ser un numero entero entre 1 y 86400.\n");
+                continue;
+            }
+            lanzar_riego_async(1, segundos_riego);
         }
         else if (op == 4)
         {

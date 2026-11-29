@@ -48,7 +48,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.FO
-    command: ["./fo_app", "broker:29092", "OP-01", "rutinas.txt"]
+    command: ["./fo_app", "broker:29092", "OP-01", "300", "rutinas.txt"]
     stdin_open: true 
     tty: true
     volumes:
@@ -61,7 +61,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.FO
-    command: ["./fo_app", "broker:29092", "OP-02"]
+    command: ["./fo_app", "broker:29092", "OP-02", "300"]
     stdin_open: true
     tty: true
     volumes:

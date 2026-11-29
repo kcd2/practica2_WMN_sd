@@ -26,4 +26,8 @@ int cifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char
 int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char *base64,
               char *salida, int tam_salida);
 
+// TEMPORAL hasta la #21: la misma clave fija para todas las estaciones, solo para probar el cifrado.
+// Con la #21 cada estación recibe su propia clave al autenticarse en Central y esto se quita
+void clave_de_prueba(unsigned char clave[CLAVE_BYTES]);
+
 #endif
