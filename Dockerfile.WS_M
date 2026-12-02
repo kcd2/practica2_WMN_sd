@@ -1,6 +1,6 @@
 FROM ubuntu:22.04
-RUN apt-get update && apt-get install -y gcc
+RUN apt-get update && apt-get install -y gcc libcurl4-openssl-dev libssl-dev ca-certificates
 WORKDIR /app
 COPY . .
-RUN gcc -o WM_WS_M WM_WS/WM_WS_M.c -lpthread
+RUN gcc -o WM_WS_M WM_WS/WM_WS_M.c comun/cifrado.c -lpthread -lcurl -lcrypto
 CMD ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"]

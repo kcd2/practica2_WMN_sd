@@ -129,6 +129,25 @@
     .info-value.bad { color: var(--fuga); }
     .info-value.unknown { color: var(--suave); }
 
+    /* mando de Central: las mismas órdenes que el menú de consola */
+    .command { margin-bottom: 16px; }
+    .command-body { padding: 16px 20px 18px; }
+    .command-note { margin: 2px 0 0; color: var(--suave); font-size: 14px; }
+    .command-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(90px, .55fr) minmax(0, 1fr) auto; align-items: end; gap: 12px; margin-top: 14px; }
+    .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .field-label { color: var(--suave); font-size: 13px; font-weight: 600; }
+    .control { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--linea); border-radius: 9px; background: var(--superficie); color: var(--tinta); font: inherit; font-size: 14px; }
+    .control:hover { border-color: var(--suave); }
+    .control:disabled { opacity: .5; cursor: not-allowed; }
+    .control:focus-visible, .button:focus-visible { outline: 2px solid var(--agua); outline-offset: 2px; }
+    .button { height: 38px; padding: 0 18px; border: 0; border-radius: 9px; background: var(--agua); color: var(--superficie); font: inherit; font-size: 14px; font-weight: 650; white-space: nowrap; cursor: pointer; }
+    .button:hover { filter: brightness(1.08); }
+    .button:disabled { opacity: .6; cursor: progress; }
+    .command-result { min-height: 21px; margin: 12px 0 0; font-size: 14px; }
+    .command-result.ok { color: var(--ok); }
+    .command-result.error { color: var(--fuga); }
+    .command-result.pending { color: var(--suave); }
+
     /* tabla de estaciones */
     .panel { overflow: hidden; }
     .panel-head { padding: 16px 20px 12px; }
@@ -144,6 +163,7 @@
     .station-id { color: var(--tinta); font-weight: 650; }
     .unit { margin-left: 4px; color: var(--suave); font-size: 12px; }
     .muted-value { color: var(--suave); }
+    .weather-note { display: block; margin-top: 2px; color: var(--fuera); font-size: 13px; font-weight: 600; }
     .table-message { padding: 28px 20px; color: var(--suave); text-align: center; }
     .footnote { margin: 0; padding: 12px 20px; border-top: 1px solid var(--linea); color: var(--suave); font-size: 13px; }
 
@@ -176,6 +196,7 @@
       .state-count { margin: 0; font-size: 20px; }
       .overview-foot { grid-template-columns: 1fr; }
       .info-item + .info-item { border-top: 1px solid var(--linea); border-left: 0; }
+      .command-form { grid-template-columns: 1fr; }
 
       /* en el móvil cada estación se ve como una tarjeta */
       table { min-width: 0; }
@@ -263,6 +284,39 @@
       </div>
     </section>
 
+    <section class="card command" aria-labelledby="commandTitle">
+      <div class="command-body">
+        <h2 class="section-title" id="commandTitle">Mando de Central</h2>
+        <p class="command-note">Las mismas opciones que el menú de consola de Central, para una estación o para todas.</p>
+        <form id="commandForm" class="command-form">
+          <label class="field">
+            <span class="field-label">Orden</span>
+            <select id="commandAction" class="control">
+              <option value="INICIAR_RIEGO">Iniciar riego</option>
+              <option value="BLOQUEAR">Bloquear (fuera de servicio)</option>
+              <option value="ACTIVAR">Activar</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Estación</span>
+            <select id="commandTarget" class="control">
+              <option value="TODAS">Todas las estaciones</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Segundos</span>
+            <input id="commandSeconds" class="control" type="number" min="1" max="86400" step="1" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span class="field-label">Clave de Central</span>
+            <input id="commandKey" class="control" type="password" autocomplete="off" spellcheck="false">
+          </label>
+          <button id="commandSend" class="button" type="submit">Enviar orden</button>
+        </form>
+        <p id="commandResult" class="command-result" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
     <section class="card panel" aria-labelledby="stationsTitle">
       <div class="panel-head">
         <h2 class="section-title" id="stationsTitle">Estaciones de riego</h2>
@@ -290,6 +344,8 @@
     const previousStatus = new Map(); // último estado conocido de cada estación
     const changedAt = new Map(); // momento en el que cambió de estado cada estación
     let lastUpdate = 0; // momento de la última respuesta correcta de Central
+    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar' };
+    let stationOptionsKey = ''; // estaciones que hay ahora en el desplegable del mando
 
     // escapa caracteres especiales antes de mostrarlos como texto.
     function escapeHtml(value) {
@@ -395,6 +451,23 @@
       setText(document.getElementById('stationCount'), total);
     }
 
+    // texto de la alerta de clima de una estación, o '' si no tiene.
+    function weatherText(station, status) {
+      const alert = station.alerta;
+      if (!alert || typeof alert !== 'object') {
+        return '';
+      }
+      let text = `Alerta de clima: ${String(alert.motivo ?? '').toLowerCase()} en ${alert.ciudad ?? '—'}`;
+      const temperature = alert.temperatura;
+      if (temperature !== null && temperature !== undefined && Number.isFinite(Number(temperature))) {
+        text += ` (${formatNumber(temperature)} ºC)`;
+      }
+      if (status === 'REGANDO') {
+        text += '. Al terminar el riego quedará fuera de servicio';
+      }
+      return text;
+    }
+
     // construye las filas de la tabla con las estaciones recibidas
     function renderStations(stations) {
       const body = document.getElementById('stationsBody');
@@ -447,15 +520,148 @@
           flow = `${formatNumber(flowValue)}<span class="unit">L/min</span>`;
           volume = `${formatNumber(volumeValue)}<span class="unit">L</span>`;
         }
+        let weather = '';
+        const weatherMessage = weatherText(station, status);
+        if (weatherMessage) {
+          weather = `<span class="weather-note">${escapeHtml(weatherMessage)}</span>`;
+        }
         return `<tr${rowAttributes}>
           <td class="cell-id" data-label="Estación"><span class="station-id">${escapeHtml(id)}</span></td>
-          <td class="cell-location" data-label="Ubicación">${escapeHtml(station.ubicacion ?? station.location ?? '—')}</td>
+          <td class="cell-location" data-label="Ubicación">${escapeHtml(station.ubicacion ?? station.location ?? '—')}${weather}</td>
           <td class="cell-status" data-label="Estado"><span class="badge ${status}">${statusLabels[status]}</span></td>
           <td class="cell-flow num" data-label="Caudal">${flow}</td>
           <td class="cell-volume num" data-label="Volumen">${volume}</td>
           <td class="cell-operator" data-label="Operario">${operator}</td>
         </tr>`;
       }).join('');
+    }
+
+    // rellena el desplegable de estaciones del mando sin perder la que estaba elegida.
+    function renderStationOptions(stations) {
+      const options = stations.map(station => ({
+        id: String(station.id ?? station.id_estacion ?? ''),
+        location: String(station.ubicacion ?? station.location ?? '')
+      })).filter(option => option.id);
+      const key = options.map(option => `${option.id}|${option.location}`).join(';');
+      if (key === stationOptionsKey) {
+        return; // si no ha cambiado no se repinta, así no se cierra el desplegable si está abierto
+      }
+      stationOptionsKey = key;
+      const select = document.getElementById('commandTarget');
+      const selected = select.value;
+      select.innerHTML = '<option value="TODAS">Todas las estaciones</option>' + options.map(option => {
+        // una opción por estación, con su ubicación para reconocerla.
+        let label = option.id;
+        if (option.location) {
+          label = `${option.id} · ${option.location}`;
+        }
+        return `<option value="${escapeHtml(option.id)}">${escapeHtml(label)}</option>`;
+      }).join('');
+      if (Array.from(select.options).some(option => option.value === selected)) {
+        select.value = selected;
+      }
+    }
+
+    // muestra debajo del formulario cómo ha ido la última orden.
+    function showCommandResult(text, kind) {
+      const result = document.getElementById('commandResult');
+      result.textContent = text;
+      result.className = `command-result ${kind}`;
+    }
+
+    // texto cuando Central ha aplicado la orden.
+    function commandSuccessText(action, target, data) {
+      if (target === 'TODAS' && action === 'INICIAR_RIEGO') {
+        return `Iniciar riego de ${data.segundos} s: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
+      }
+      if (target === 'TODAS') {
+        return `${actionNames[action]}: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
+      }
+      if (action === 'INICIAR_RIEGO') {
+        return `Riego de ${data.segundos} s iniciado en ${target}.`;
+      }
+      if (action === 'BLOQUEAR') {
+        return `${target} bloqueada: queda fuera de servicio.`;
+      }
+      return `${target} activada.`;
+    }
+
+    // texto cuando la estación existe pero su estado no permite la orden (409).
+    function commandConflictText(action, target) {
+      if (target === 'TODAS') {
+        return 'Ninguna estación estaba en un estado que permita esa orden.';
+      }
+      if (action === 'INICIAR_RIEGO') {
+        return `${target} no puede regar ahora: tiene que estar disponible y sin alerta de clima.`;
+      }
+      if (action === 'ACTIVAR') {
+        return `${target} no se puede activar: no está fuera de servicio o tiene una alerta de clima.`;
+      }
+      return `Central no ha podido aplicar la orden en ${target}.`;
+    }
+
+    // envía a Central la orden elegida (POST /api/ordenes) con la clave en la cabecera X-API-Key.
+    async function sendCommand(event) {
+      event.preventDefault();
+      const action = document.getElementById('commandAction').value;
+      const target = document.getElementById('commandTarget').value;
+      const keyInput = document.getElementById('commandKey');
+      const button = document.getElementById('commandSend');
+      if (!keyInput.value) {
+        showCommandResult('Escribe la clave de Central para poder enviar órdenes.', 'error');
+        keyInput.focus();
+        return;
+      }
+      if (/[^\x20-\x7e]/.test(keyInput.value)) {
+        showCommandResult('La clave solo puede tener letras sin tildes, números y símbolos básicos.', 'error');
+        keyInput.focus();
+        return;
+      }
+      const order = { accion: action, destino: target };
+      if (action === 'INICIAR_RIEGO') {
+        // el riego dura lo que se pida aquí, igual que cuando lo pide un operario
+        const secondsInput = document.getElementById('commandSeconds');
+        const seconds = Number(secondsInput.value);
+        if (!/^\d+$/.test(secondsInput.value) || seconds < 1 || seconds > 86400) {
+          showCommandResult('Escribe cuántos segundos dura el riego (un número entero entre 1 y 86400).', 'error');
+          secondsInput.focus();
+          return;
+        }
+        order.segundos = seconds;
+      }
+      button.disabled = true;
+      showCommandResult('Enviando la orden a Central…', 'pending');
+      try {
+        const response = await fetch('/api/ordenes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-API-Key': keyInput.value },
+          body: JSON.stringify(order),
+          cache: 'no-store',
+          signal: AbortSignal.timeout?.(5000)
+        });
+        let data = {};
+        try {
+          data = await response.json();
+        } catch (_) {
+          data = {};
+        }
+        if (response.ok) {
+          showCommandResult(commandSuccessText(action, target, data), 'ok');
+        } else if (response.status === 401) {
+          showCommandResult('La clave no es correcta.', 'error');
+          keyInput.select();
+        } else if (response.status === 404) {
+          showCommandResult(`${target} no está registrada en Central.`, 'error');
+        } else if (response.status === 409) {
+          showCommandResult(commandConflictText(action, target), 'error');
+        } else {
+          showCommandResult(data.error || `Central ha respondido con el código ${response.status}.`, 'error');
+        }
+      } catch (_) {
+        showCommandResult('No se ha podido contactar con Central. Vuelve a intentarlo.', 'error');
+      } finally {
+        button.disabled = false;
+      }
     }
 
     // consulta la API y refresca los datos del panel.
@@ -482,6 +688,7 @@
         setText(document.getElementById('lastRequest'), data.ultima_peticion || 'Sin peticiones recientes');
         renderSummary(data.stations);
         renderStations(data.stations);
+        renderStationOptions(data.stations);
       } catch (_) {
         setApiState(false);
         const centralEl = document.getElementById('centralStatus');
@@ -496,6 +703,14 @@
       }
     }
 
+    // los segundos solo hacen falta para iniciar un riego.
+    function updateSecondsField() {
+      document.getElementById('commandSeconds').disabled = document.getElementById('commandAction').value !== 'INICIAR_RIEGO';
+    }
+
+    document.getElementById('commandForm').addEventListener('submit', sendCommand);
+    document.getElementById('commandAction').addEventListener('change', updateSecondsField);
+    updateSecondsField();
     window.setInterval(updateFreshness, 1000);
     actualizarPanel();
   </script>
