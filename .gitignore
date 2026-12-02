@@ -7,3 +7,5 @@
 /fo_data/operacion_pendiente.txt
 /engine_data/
 /.env
+node_modules/
+/WM_Registry/certs/*.pem
