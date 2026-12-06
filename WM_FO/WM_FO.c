@@ -413,7 +413,7 @@ int main(int argc, char *argv[]) {
 
     char *brokers = argv[1];
     char *id_operador = argv[2];
-    // el operario decide cuánto dura cada riego que pide (no está fijo en el código); viaja en cada petición
+    // el operario dice cuánto dura cada riego y va en cada petición
     char *fin_numero = NULL;
     long segundos_leidos = strtol(argv[3], &fin_numero, 10);
     if (fin_numero == argv[3] || *fin_numero != '\0' || segundos_leidos < 1 || segundos_leidos > 86400) {

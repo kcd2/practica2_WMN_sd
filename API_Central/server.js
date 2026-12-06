@@ -4,25 +4,25 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-// misma base de datos que usa Central (en Docker o Railway se puede cambiar con DB_PATH)
+// la misma BD que usa Central (en Docker o Railway se cambia con DB_PATH)
 const RUTA_BD = process.env.DB_PATH || path.join(__dirname, '..', 'db_data', 'water_management.db');
-const RUTA_LOG = path.join(path.dirname(RUTA_BD), 'auditoria.log'); // la misma copia en fichero que escribe Central
-const PUERTO = process.env.API_PORT || 3000; // no usamos PORT porque en el contenedor ya lo usa el panel de Central
+const RUTA_LOG = path.join(path.dirname(RUTA_BD), 'auditoria.log'); // el mismo fichero de auditoría que escribe Central
+const PUERTO = process.env.API_PORT || 3000; // no uso PORT porque en el contenedor ya lo usa el panel de Central
 
-// claves de los clientes de la API: van en variables de entorno, nunca en el código
-// WM_W puede crear y borrar alertas; el Front solo puede consultar
+// claves de los clientes en variables de entorno, nunca en el código
+// WM_W puede crear y borrar alertas, el Front solo consultar
 const CLIENTES = [
   { nombre: 'WM_W', clave: process.env.CLAVE_WM_W, gestiona_alertas: true },
   { nombre: 'FRONT', clave: process.env.CLAVE_FRONT, gestiona_alertas: false },
 ].filter((cliente) => cliente.clave);
 
-const FORMATO_ID = /^[A-Za-z0-9_-]{1,32}$/; // WS-01, OP-02... (letras, números, guion y guion bajo)
+const FORMATO_ID = /^[A-Za-z0-9_-]{1,32}$/; // WS-01, OP-02... (letras, números, - y _)
 
 fs.mkdirSync(path.dirname(RUTA_BD), { recursive: true }); // por si la API arranca antes que Central
 const db = new sqlite3.Database(RUTA_BD);
 db.configure('busyTimeout', 3000); // espera si Central está escribiendo
 
-// tablas que escribe esta API, con el mismo esquema que WM_Central.c, por si arranca antes que Central
+// tablas que escribe la API, igual que en WM_Central.c, por si arranca antes que Central
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS alertas (
     id_ws TEXT PRIMARY KEY, motivo TEXT NOT NULL, ciudad TEXT NOT NULL,
@@ -32,42 +32,45 @@ db.serialize(() => {
     id_origen TEXT, ip TEXT, accion TEXT NOT NULL, recurso TEXT, resultado TEXT NOT NULL, detalle TEXT)`);
 });
 
-// sqlite3 trabaja con callbacks; con estas dos funciones podemos usar await
+// sqlite3 va con callbacks, con estas dos funciones puedo usar await
 function consultar(sql, parametros = []) {
   return new Promise((resolve, reject) => {
     db.all(sql, parametros, (err, filas) => (err ? reject(err) : resolve(filas)));
   });
 }
 
+// para INSERT/UPDATE/DELETE, devuelve cuántas filas cambió
 function ejecutar(sql, parametros = []) {
   return new Promise((resolve, reject) => {
     db.run(sql, parametros, function (err) {
       if (err) reject(err);
-      else resolve(this.changes); // número de filas afectadas
+      else resolve(this.changes); // filas afectadas
     });
   });
 }
 
-// fecha actual en ISO 8601 (UTC, sin milisegundos), igual que la auditoría de Central
+// fecha de ahora en ISO 8601 (UTC), igual que la auditoría de Central
 function ahoraISO() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-// Central guarda las horas en segundos desde 1970: las devolvemos en ISO 8601
+// Central guarda las horas en segundos desde 1970, aquí las paso a ISO 8601
 function fecha(segundos) {
   if (!segundos) return null;
   return new Date(segundos * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+// ip del cliente para la auditoría
 function ipCliente(req) {
-  return (req.ip || '').replace(/^::ffff:/, ''); // quita el prefijo IPv6 de las direcciones IPv4
+  return (req.ip || '').replace(/^::ffff:/, ''); // quito el ::ffff: de las ip v4
 }
 
+// texto no vacío y de máximo 100 caracteres
 function textoValido(texto) {
   return typeof texto === 'string' && texto.trim().length > 0 && texto.length <= 100;
 }
 
-// auditoría (#30): misma tabla y mismo formato de fichero que la función auditar() de Central
+// auditoría (#30): misma tabla y mismo fichero que auditar() de Central
 function auditar(origen, idOrigen, ip, accion, recurso, resultado, detalle) {
   const evento = { fecha_hora: ahoraISO(), origen, id_origen: idOrigen, ip, accion, recurso, resultado, detalle };
   db.run(
@@ -82,14 +85,14 @@ function auditar(origen, idOrigen, ip, accion, recurso, resultado, detalle) {
   });
 }
 
-// compara las claves en tiempo constante, para que no se puedan adivinar midiendo lo que tarda la respuesta
+// compara las claves en tiempo constante para que no se adivinen por lo que tarda
 function mismaClave(a, b) {
   const hashA = crypto.createHash('sha256').update(a).digest();
   const hashB = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-// autenticación (¿quién eres?) y autorización (¿puedes hacerlo?) para crear y borrar alertas
+// autenticación (¿quién eres?) y autorización (¿puedes?) para crear y borrar alertas
 function soloWMW(req, res, next) {
   const clave = req.get('X-API-Key') || '';
   const cliente = CLIENTES.find((c) => mismaClave(c.clave, clave));
@@ -106,6 +109,7 @@ function soloWMW(req, res, next) {
   next();
 }
 
+// pasa una fila de la BD al json que devuelve la API
 function estacionJSON(fila) {
   let alerta = null;
   if (fila.alerta_motivo) {
@@ -120,7 +124,7 @@ function estacionJSON(fila) {
     operario: fila.operario,
     ultimo_latido: fecha(fila.ultimo_latido),
     registrada: null, // pendiente de la tabla del Registry (#22)
-    clave_activa: null, // pendiente de las claves de Central (#21); la clave en sí nunca se devuelve
+    clave_activa: null, // pendiente de las claves de Central (#21), la clave nunca se devuelve
     alerta,
   };
 }
@@ -130,16 +134,16 @@ const SQL_ESTACIONES = `SELECT e.id, e.ubicacion, e.estado, e.caudal, e.volumen,
   FROM estaciones e LEFT JOIN alertas a ON a.id_ws = e.id`;
 
 const app = express();
-if (process.env.TRUST_PROXY) app.set('trust proxy', 1); // en Railway, para ver la IP real del cliente y no la del proxy
+if (process.env.TRUST_PROXY) app.set('trust proxy', 1); // en Railway, para ver la ip real y no la del proxy
 app.use(express.json());
 
-// el Front se abre en el navegador desde otro dominio: le dejamos leer las respuestas
+// el Front está en otro dominio, le dejo leer las respuestas
 app.use((req, res, next) => {
   res.set('Access-Control-Allow-Origin', '*');
   next();
 });
 
-// cualquier ruta con :id comprueba primero que el ID tiene un formato válido
+// todas las rutas con :id comprueban antes el formato del ID
 app.param('id', (req, res, next, id) => {
   if (!FORMATO_ID.test(id)) return res.status(400).json({ error: 'Formato de ID no válido' });
   next();
@@ -207,7 +211,7 @@ app.post('/api/alertas/:id', soloWMW, async (req, res) => {
     await ejecutar('INSERT INTO alertas (id_ws, motivo, ciudad, temperatura, fecha_hora) VALUES (?, ?, ?, ?, ?)',
       [alerta.id_ws, alerta.motivo, alerta.ciudad, alerta.temperatura, alerta.fecha_hora]);
   } catch (err) {
-    // la clave primaria es id_ws: si ya hay una alerta para esa estación, el INSERT falla
+    // id_ws es la clave primaria, si ya hay alerta para esa estación el INSERT falla
     if (err.code === 'SQLITE_CONSTRAINT') return res.status(409).json({ error: 'Esa estación ya tiene una alerta activa' });
     throw err;
   }
@@ -224,7 +228,7 @@ app.delete('/api/alertas/:id', soloWMW, async (req, res) => {
   res.json({ mensaje: 'Alerta cancelada', id_ws: req.params.id });
 });
 
-// GET /api/auditoria?limite=50&resultado=ERROR -> últimos eventos (el más reciente primero)
+// GET /api/auditoria?limite=50&resultado=ERROR -> últimos eventos (el más nuevo primero)
 app.get('/api/auditoria', async (req, res) => {
   const limite = req.query.limite === undefined ? 50 : Number(req.query.limite);
   const resultado = req.query.resultado;
@@ -240,11 +244,12 @@ app.get('/api/auditoria', async (req, res) => {
   res.json(filas);
 });
 
+// cualquier otra ruta da 404
 app.use((req, res) => {
   res.status(404).json({ error: 'Ruta no encontrada' });
 });
 
-// errores: JSON mal formado (400) o fallo de la base de datos (500). Respondemos en vez de tumbar el servidor
+// errores: json mal formado (400) o fallo de la BD (500), respondo en vez de tumbar el servidor
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'El cuerpo no es un JSON válido' });
   console.error('[API_Central] Error:', err.message);

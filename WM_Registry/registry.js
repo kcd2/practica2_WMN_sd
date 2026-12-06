@@ -7,19 +7,19 @@ const express = require('express');
 const db = require('./db');
 
 const app = express();
-if (process.env.TRUST_PROXY) app.set('trust proxy', 1); // en Railway, para ver la IP real de la estación y no la del proxy
+if (process.env.TRUST_PROXY) app.set('trust proxy', 1); // en Railway, para ver la ip real de la estación y no la del proxy
 app.use(express.json());
 
-// no usamos PORT porque en el contenedor de Central ya lo usa el panel
+// no uso PORT porque en el contenedor de Central ya lo usa el panel
 const PORT = process.env.REGISTRY_PORT || 8443;
-const FORMATO_ID = /^[A-Za-z0-9_-]{1,32}$/; // WS-01, WS-02... (el mismo formato que acepta API_Central)
+const FORMATO_ID = /^[A-Za-z0-9_-]{1,32}$/; // WS-01, WS-02... (el mismo formato que en API_Central)
 
+// ip de la estación para la auditoría
 function ipCliente(req) {
-  return (req.ip || 'N/A').replace(/^::ffff:/, ''); // quita el prefijo IPv6 de las direcciones IPv4
+  return (req.ip || 'N/A').replace(/^::ffff:/, ''); // quito el ::ffff: de las ip v4
 }
 
-// auditoría: misma tabla y mismo fichero que auditar() de Central y de API_Central (#30)
-// cuándo, quién (origen + id_origen), desde dónde (ip), qué (accion), a qué (recurso), resultado y detalle
+// auditoría (#30): misma tabla y mismo fichero que Central y API_Central
 function registrarAuditoria(idOrigen, ip, accion, resultado, descripcion) {
   const evento = {
     fecha_hora: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -43,7 +43,7 @@ function registrarAuditoria(idOrigen, ip, accion, resultado, descripcion) {
   });
 }
 
-// cualquier ruta con :id comprueba primero que el ID tiene un formato válido
+// todas las rutas con :id comprueban antes el formato del ID
 app.param('id', (req, res, next, id) => {
   if (!FORMATO_ID.test(id)) return res.status(400).json({ error: 'Formato de ID no válido' });
   next();
@@ -132,16 +132,17 @@ app.delete('/registry/estaciones/:id', (req, res) => {
   });
 });
 
-// cualquier otra ruta, y los errores (JSON mal formado, fallos inesperados), también responden en JSON
+// cualquier otra ruta da 404 en json
 app.use((req, res) => res.status(404).json({ error: 'Ruta no encontrada' }));
+// errores (json mal formado o fallos) también en json
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'El cuerpo no es un JSON válido' });
   console.error('[WM_Registry] Error:', err.message);
   res.status(500).json({ error: 'Error interno' });
 });
 
-// En local va por HTTPS con el certificado de certs/. En Railway el HTTPS lo pone su proxy:
-// allí se arranca con REGISTRY_SIN_TLS=1 y el Registry escucha en HTTP dentro del contenedor.
+// en local va por https con certs/, en Railway el https lo pone su proxy
+// y allí se arranca con REGISTRY_SIN_TLS=1 (http dentro del contenedor)
 const rutaKey = path.join(__dirname, 'certs', 'key.pem');
 const rutaCert = path.join(__dirname, 'certs', 'cert.pem');
 

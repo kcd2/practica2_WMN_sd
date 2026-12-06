@@ -451,7 +451,7 @@
       setText(document.getElementById('stationCount'), total);
     }
 
-    // texto de la alerta de clima de una estación, o '' si no tiene.
+    // texto de la alerta de clima de la estación, '' si no tiene
     function weatherText(station, status) {
       const alert = station.alerta;
       if (!alert || typeof alert !== 'object') {
@@ -536,7 +536,7 @@
       }).join('');
     }
 
-    // rellena el desplegable de estaciones del mando sin perder la que estaba elegida.
+    // rellena el desplegable del mando sin perder la estación elegida
     function renderStationOptions(stations) {
       const options = stations.map(station => ({
         id: String(station.id ?? station.id_estacion ?? ''),
@@ -544,13 +544,13 @@
       })).filter(option => option.id);
       const key = options.map(option => `${option.id}|${option.location}`).join(';');
       if (key === stationOptionsKey) {
-        return; // si no ha cambiado no se repinta, así no se cierra el desplegable si está abierto
+        return; // si no cambió no lo repinto, así no se cierra el desplegable
       }
       stationOptionsKey = key;
       const select = document.getElementById('commandTarget');
       const selected = select.value;
       select.innerHTML = '<option value="TODAS">Todas las estaciones</option>' + options.map(option => {
-        // una opción por estación, con su ubicación para reconocerla.
+        // una opción por estación con su ubicación
         let label = option.id;
         if (option.location) {
           label = `${option.id} · ${option.location}`;
@@ -562,14 +562,14 @@
       }
     }
 
-    // muestra debajo del formulario cómo ha ido la última orden.
+    // enseña debajo del formulario cómo fue la última orden
     function showCommandResult(text, kind) {
       const result = document.getElementById('commandResult');
       result.textContent = text;
       result.className = `command-result ${kind}`;
     }
 
-    // texto cuando Central ha aplicado la orden.
+    // texto cuando Central aplicó la orden
     function commandSuccessText(action, target, data) {
       if (target === 'TODAS' && action === 'INICIAR_RIEGO') {
         return `Iniciar riego de ${data.segundos} s: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
@@ -586,7 +586,7 @@
       return `${target} activada.`;
     }
 
-    // texto cuando la estación existe pero su estado no permite la orden (409).
+    // texto cuando la estación existe pero su estado no deja hacer la orden (409)
     function commandConflictText(action, target) {
       if (target === 'TODAS') {
         return 'Ninguna estación estaba en un estado que permita esa orden.';
@@ -600,7 +600,7 @@
       return `Central no ha podido aplicar la orden en ${target}.`;
     }
 
-    // envía a Central la orden elegida (POST /api/ordenes) con la clave en la cabecera X-API-Key.
+    // manda la orden a Central (POST /api/ordenes) con la clave en X-API-Key
     async function sendCommand(event) {
       event.preventDefault();
       const action = document.getElementById('commandAction').value;
@@ -703,7 +703,7 @@
       }
     }
 
-    // los segundos solo hacen falta para iniciar un riego.
+    // los segundos solo hacen falta para iniciar riego
     function updateSecondsField() {
       document.getElementById('commandSeconds').disabled = document.getElementById('commandAction').value !== 'INICIAR_RIEGO';
     }

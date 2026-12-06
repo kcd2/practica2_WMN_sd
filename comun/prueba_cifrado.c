@@ -1,11 +1,12 @@
-// Prueba de las funciones de cifrado (#25)
-// Compilar desde la raíz: gcc -Wall -o prueba_cifrado comun/prueba_cifrado.c comun/cifrado.c -lcrypto
+// prueba de las funciones de cifrado (#25)
+// se compila desde la raíz: gcc -Wall -o prueba_cifrado comun/prueba_cifrado.c comun/cifrado.c -lcrypto
 #include <stdio.h>
 #include <string.h>
 #include "cifrado.h"
 
 int fallos = 0;
 
+// enseña si la prueba sale bien o mal y cuenta los fallos
 void comprobar(const char *prueba, int ok) {
     if (ok) {
         printf("[ OK  ] %s\n", prueba);
@@ -15,6 +16,7 @@ void comprobar(const char *prueba, int ok) {
     }
 }
 
+// lanza todas las pruebas del cifrado
 int main(void) {
     unsigned char clave[CLAVE_BYTES];
     unsigned char otra_clave[CLAVE_BYTES];

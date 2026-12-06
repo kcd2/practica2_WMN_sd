@@ -1,7 +1,7 @@
 #!/bin/sh
-# Certificado autofirmado para WM_Registry (válido 1 año).
-# Lleva SAN con los nombres por los que se conecta el Monitor; sin ellos libcurl rechaza el certificado.
-# Uso: ./generar_certs.sh [nombre_o_ip_extra]   (p. ej. la IP del PC del laboratorio donde corre)
+# certificado autofirmado para WM_Registry (dura 1 año)
+# lleva SAN con los nombres que usa el Monitor, si no libcurl lo rechaza
+# uso: ./generar_certs.sh [nombre_o_ip_extra]   (ej la IP del PC del laboratorio)
 cd "$(dirname "$0")" || exit 1
 mkdir -p certs
 SAN="DNS:localhost,DNS:central,IP:127.0.0.1"

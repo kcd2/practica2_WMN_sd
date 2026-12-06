@@ -22,8 +22,8 @@ char *puerto_local_engine;
 char *id_estacion;
 char *ubicacion;
 
-char url_registry[256];         // https://<central>:8443 o lo que diga REGISTRY_URL
-const char *ca_registry = NULL; // certificado del Registry (REGISTRY_CA); sin él se usan las CA del sistema
+char url_registry[256];         // https://<central>:8443 o lo que ponga REGISTRY_URL
+const char *ca_registry = NULL; // cert del Registry (REGISTRY_CA), si no se usan las CA del sistema
 char ruta_credencial[256];      // ws_data/<id>_credencial.txt
 
 int s_local_servidor = -1;
@@ -32,7 +32,7 @@ int engine_conectado = 0;
 int en_fuga = 0;        // 0 = DISPONIBLE, 1 = FUGA
 int comando_engine = 0; // 0 = PING normal, 1 = DETENER_FUGA, 2 = RESTABLECER
 int central_conectada = 0;
-unsigned char clave_estacion[CLAVE_BYTES]; // clave con la que se cifra lo que se habla con Central (#26)
+unsigned char clave_estacion[CLAVE_BYTES]; // clave para cifrar con Central (#26)
 pthread_mutex_t mutex_estado_monitor = PTHREAD_MUTEX_INITIALIZER;
 
 // cierra los sockets del Monitor cuando termina el proceso
@@ -56,8 +56,7 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
     int s;
     int n, enviados, recibidos;
     int es_latido = strncmp(mensaje, "LATIDO#", 7) == 0;
-    // #26: todo lo que va a Central sale cifrado con la clave de la estación (ENC#<id>#<base64>), menos el
-    // REGISTRO, que es la autenticación (con la #21 será el reto-respuesta)
+    // #26: todo lo que mando a Central va cifrado (ENC#<id>#<base64>) menos el REGISTRO
     int cifrada = strncmp(mensaje, "REGISTRO#", 9) != 0;
     char trama[2048];
     const char *a_enviar = mensaje;
@@ -165,7 +164,7 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
     }
     respuesta[recibidos] = '\0';
     if (cifrada) {
-        // la respuesta también llega cifrada con nuestra clave; si no se puede descifrar, no nos fiamos de ella
+        // la respuesta también viene cifrada, si no se puede descifrar no me fío
         char prefijo[160];
         char claro[512];
         snprintf(prefijo, sizeof(prefijo), "ENC#%s#", id_estacion);
@@ -390,19 +389,20 @@ void *hilo_servidor_engine(void *arg)
     return NULL;
 }
 
-// libcurl entrega la respuesta del Registry por trozos: la vamos guardando aquí
+// aquí voy guardando la respuesta del Registry, libcurl la da a trozos
 struct respuesta_http {
     char datos[1024];
     size_t usado;
 };
 
+// libcurl llama a esto con cada trozo de la respuesta
 size_t guardar_respuesta(char *trozo, size_t tam, size_t n, void *destino)
 {
     struct respuesta_http *r = (struct respuesta_http *)destino;
     size_t bytes = tam * n;
     size_t caben = sizeof(r->datos) - 1 - r->usado;
     if (bytes > caben) {
-        bytes = caben; // las respuestas del Registry son cortas; si no cabe, se recorta
+        bytes = caben; // las respuestas son cortas, si no cabe se recorta
     }
     memcpy(r->datos + r->usado, trozo, bytes);
     r->usado += bytes;
@@ -410,7 +410,7 @@ size_t guardar_respuesta(char *trozo, size_t tam, size_t n, void *destino)
     return tam * n;
 }
 
-// petición HTTPS a WM_Registry. Devuelve el código HTTP (201, 404...) o 0 si no se pudo conectar
+// petición https al Registry, devuelve el código http (201, 404...) o 0 si no conecta
 long peticion_registry(const char *metodo, const char *cuerpo_json, struct respuesta_http *respuesta)
 {
     char url[512];
@@ -430,8 +430,7 @@ long peticion_registry(const char *metodo, const char *cuerpo_json, struct respu
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, cabeceras);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, cuerpo_json);
     }
-    // canal seguro: se comprueba que el certificado es el del Registry y que coincide con el nombre del servidor.
-    // No se desactiva nunca, porque entonces cualquiera podría hacerse pasar por el Registry
+    // compruebo que el certificado es el del Registry y que el nombre coincide (nunca lo desactivo)
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     if (ca_registry != NULL) {
@@ -452,7 +451,7 @@ long peticion_registry(const char *metodo, const char *cuerpo_json, struct respu
     return codigo;
 }
 
-// saca el valor de un campo de texto de un JSON sencillo: "credencial":"abc" -> abc
+// saca un campo de texto de un json sencillo: "credencial":"abc" -> abc
 int leer_campo_json(const char *json, const char *campo, char *valor, size_t tam)
 {
     char patron[64];
@@ -471,7 +470,7 @@ int leer_campo_json(const char *json, const char *campo, char *valor, size_t tam
     return 0;
 }
 
-// guarda la credencial en un fichero que solo puede leer el usuario (permisos 600) y fuera del repositorio
+// guarda la credencial en un fichero con permisos 600 (solo lo lee el usuario)
 int guardar_credencial(const char *credencial)
 {
     mkdir("ws_data", 0700);
@@ -479,7 +478,7 @@ int guardar_credencial(const char *credencial)
     if (fd == -1) {
         return -1;
     }
-    fchmod(fd, 0600); // por si el fichero ya existía con otros permisos
+    fchmod(fd, 0600); // por si ya existía con otros permisos
     size_t n = strlen(credencial);
     int ok = write(fd, credencial, n) == (ssize_t)n && write(fd, "\n", 1) == 1;
     close(fd);
@@ -489,7 +488,7 @@ int guardar_credencial(const char *credencial)
     return 0;
 }
 
-// opción del menú: alta en WM_Registry por HTTPS y guardado de la credencial que devuelve
+// opción 3 del menú: alta en el Registry por https y guardo la credencial
 void alta_registry(void)
 {
     char ubicacion_json[256];
@@ -498,7 +497,7 @@ void alta_registry(void)
     struct respuesta_http respuesta;
     size_t j = 0;
 
-    // la ubicación va dentro de un JSON: escapamos comillas y barras para no romperlo
+    // escapo comillas y barras para no romper el json
     for (size_t i = 0; ubicacion[i] != '\0' && j < sizeof(ubicacion_json) - 2; i++) {
         if (ubicacion[i] == '"' || ubicacion[i] == '\\') {
             ubicacion_json[j++] = '\\';
@@ -516,7 +515,7 @@ void alta_registry(void)
         } else if (guardar_credencial(credencial) != 0) {
             fprintf(stderr, "[MONITOR] Alta hecha, pero no se pudo guardar la credencial en %s\n", ruta_credencial);
         } else {
-            printf("[MONITOR] Alta correcta. Credencial guardada en %s\n", ruta_credencial); // nunca se imprime la credencial
+            printf("[MONITOR] Alta correcta. Credencial guardada en %s\n", ruta_credencial); // la credencial nunca se imprime
         }
     } else if (codigo == 409) {
         printf("[MONITOR] %s ya estaba dada de alta en WM_Registry. Si se perdio la credencial, hay que darla de baja y de alta otra vez.\n", id_estacion);
@@ -525,7 +524,7 @@ void alta_registry(void)
     }
 }
 
-// opción del menú: baja en WM_Registry; la credencial local se borra porque ya no sirve
+// opción 4 del menú: baja en el Registry y borro la credencial local
 void baja_registry(void)
 {
     struct respuesta_http respuesta;
@@ -567,7 +566,7 @@ int main(int argc, char *argv[])
     id_estacion = argv[4];
     ubicacion = argv[5];
 
-    // WM_Registry: por defecto está junto a Central en el puerto 8443
+    // el Registry por defecto está con Central en el puerto 8443
     curl_global_init(CURL_GLOBAL_DEFAULT); // una sola vez y antes de crear los hilos
     if (getenv("REGISTRY_URL") != NULL) {
         snprintf(url_registry, sizeof(url_registry), "%s", getenv("REGISTRY_URL"));
@@ -581,7 +580,7 @@ int main(int argc, char *argv[])
     ca_registry = getenv("REGISTRY_CA");
     snprintf(ruta_credencial, sizeof(ruta_credencial), "ws_data/%s_credencial.txt", id_estacion);
 
-    clave_de_prueba(clave_estacion); // #21: la clave llegará de Central al autenticarse; de momento, la de prueba
+    clave_de_prueba(clave_estacion); // #21: la clave la dará Central al autenticarse, por ahora la de prueba
 
     snprintf(mensaje, sizeof(mensaje), "REGISTRO#%s#%s\n", id_estacion, ubicacion);
     printf("Intentando registrar [%s - %s] en %s:%s...\n", id_estacion, ubicacion, servidor_ip, servidor_puerto);

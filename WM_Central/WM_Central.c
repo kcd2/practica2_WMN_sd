@@ -59,7 +59,7 @@ void leer_ultima_peticion(char *buffer, size_t tam) {
     snprintf(buffer, tam, "Ninguna petición registrada todavía");
 }
 
-// copia el texto escapando lo que rompería el JSON (comillas, barras y caracteres de control)
+// copia el texto escapando lo que rompe el json (comillas, barras...)
 void escapar_json(const char *texto, char *destino, size_t tam) {
     size_t j = 0;
     for (size_t i = 0; texto[i] != '\0' && j + 7 < tam; i++) {
@@ -76,8 +76,7 @@ void escapar_json(const char *texto, char *destino, size_t tam) {
     destino[j] = '\0';
 }
 
-// segundos de un riego que llegan de fuera (FO, menú o panel): un entero entre 1 y 86400 (un día).
-// Devuelve 0 si no es válido. La duración la fija quien pide el riego, no está fija en el código
+// lee los segundos del riego (entre 1 y 86400), devuelve 0 si no valen
 int leer_segundos_riego(const char *texto) {
     char *fin = NULL;
     if (texto == NULL) {
@@ -96,21 +95,15 @@ int leer_segundos_riego(const char *texto) {
     return (int)valor;
 }
 
-// registro de auditoría (#30). Cada evento responde a: cuándo (fecha_hora), quién (origen + id_origen),
-// desde dónde (ip), qué (accion), a qué (recurso), resultado (OK o ERROR) y detalle.
-// Se guarda en la tabla auditoria (la enseña API_Central) y en db_data/auditoria.log (un JSON por línea).
-// origen: WS, FO, CENTRAL, WM_W o REGISTRY
-// accion: AUTENTICACION_OK, AUTENTICACION_FALLIDA, AUTORIZACION_DENEGADA, MENSAJE_RECHAZADO, CLAVE_REVOCADA,
-//         FUGA, REPARADO, CAMBIO_ESTADO, BLOQUEO, ACTIVACION, PETICION_FO, INICIO_RIEGO, FIN_RIEGO,
-//         ALERTA_CLIMA, ALERTA_CANCELADA, ERROR
-// Nunca se pasan claves ni credenciales en el detalle.
+// guarda un evento en la tabla auditoria y en db_data/auditoria.log (#30)
+// cuándo, quién, desde dónde, qué, a qué recurso, resultado y detalle (nunca claves)
 void auditar(const char *origen, const char *id_origen, const char *ip, const char *accion,
              const char *recurso, const char *resultado, const char *detalle) {
     char fecha_hora[32];
     time_t ahora = time(NULL);
     struct tm tm_utc;
     gmtime_r(&ahora, &tm_utc);
-    strftime(fecha_hora, sizeof(fecha_hora), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); // ISO 8601 en UTC
+    strftime(fecha_hora, sizeof(fecha_hora), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); // fecha en UTC (ISO 8601)
     if (id_origen == NULL) {
         id_origen = "";
     }
@@ -124,7 +117,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
         detalle = "";
     }
 
-    // 1) tabla auditoria: cada proceso hijo abre su propia conexión y busy_timeout evita que se pisen
+    // 1) a la tabla, con busy_timeout para que los hijos del fork no se pisen
     sqlite3 *db = NULL;
     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 3000);
@@ -147,7 +140,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
     }
     sqlite3_close(db);
 
-    // 2) copia en fichero: O_APPEND hace que cada línea se añada al final aunque escriban varios procesos
+    // 2) al fichero, con O_APPEND para que no se mezclen las líneas
     char e_origen[64], e_id[128], e_ip[64], e_accion[64], e_recurso[128], e_resultado[16], e_detalle[1024];
     escapar_json(origen, e_origen, sizeof(e_origen));
     escapar_json(id_origen, e_id, sizeof(e_id));
@@ -170,7 +163,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
     }
 }
 
-// guarda la última petición de un operario para que API_Central enseñe su actividad (#18)
+// guarda la última petición del operario para la API (#18)
 void anotar_peticion_operario(sqlite3 *db, const char *id_operario, const char *id_estacion, const char *resultado) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = "UPDATE operarios SET ultima_peticion = CAST(strftime('%s','now') AS INTEGER), ultima_estacion = ?, ultimo_resultado = ? WHERE id = ?;";
@@ -664,8 +657,7 @@ void *hilo_vigilancia_monitores(void *arg) {
     return NULL;
 }
 
-// copia un texto que viene de fuera (motivo y ciudad de WM_W) quitando comillas, barras y caracteres de
-// control, para que no rompa la línea del panel ni el JSON
+// limpia el texto que manda WM_W para que no rompa el json ni el panel
 void limpiar_texto(const char *texto, char *destino, size_t tam) {
     size_t j = 0;
     for (size_t i = 0; texto != NULL && texto[i] != '\0' && j + 1 < tam; i++) {
@@ -678,12 +670,8 @@ void limpiar_texto(const char *texto, char *destino, size_t tam) {
     destino[j] = '\0';
 }
 
-// alertas de clima (#34): WM_W las crea y las borra con API_Central en la tabla alertas y aquí se aplican.
-// - Estación DISPONIBLE con alerta: pasa a FUERA_SERVICIO.
-// - Regando, con fuga o desconectada: se marca (bloqueo_clima = 1); el riego en curso termina con normalidad
-//   y después queda fuera de servicio (lo hace finalizar_riego_central).
-// - Alerta cancelada: solo vuelven a DISPONIBLE las que paró el clima; una fuga o un bloqueo a mano se respetan.
-// El Engine recibe ALERTA_CLIMA (no corta el riego) y, al cancelarse, ACTIVAR_ESTACION.
+// hilo de alertas de clima (#34): cada segundo mira la tabla alertas y para o reactiva estaciones
+// si está regando termina el riego y después queda fuera de servicio
 void *hilo_alertas_clima(void *arg) {
     (void)arg;
     while (1) {
@@ -697,15 +685,15 @@ void *hilo_alertas_clima(void *arg) {
         char ids[64][128];
         char estados[64][32];
         char motivos[64][256];
-        int aplicar[64]; // 1 = alerta que se aplica, 0 = alerta cancelada
+        int aplicar[64]; // 1 = alerta que aplico, 0 = cancelada
         int cantidad = 0;
         int ok = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK;
         const char *consultas[2] = {
-            // estaciones con alerta que hay que parar o dejar marcadas (un bloqueo a mano no se marca)
+            // estaciones con alerta que hay que parar o marcar
             "SELECT e.id, e.estado, a.motivo, a.ciudad FROM estaciones e JOIN alertas a ON a.id_ws = e.id "
             "WHERE e.estado = 'DISPONIBLE' OR (e.bloqueo_clima = 0 AND (e.estado IN ('REGANDO', 'FUGA') "
             "OR (e.estado = 'DESCONECTADA' AND e.estado_pre_desconexion != 'FUERA_SERVICIO')));",
-            // estaciones que paró el clima y cuya alerta ya no existe
+            // estaciones que paró el clima y ya no tienen alerta
             "SELECT e.id, e.estado, '', '' FROM estaciones e WHERE e.bloqueo_clima = 1 "
             "AND NOT EXISTS (SELECT 1 FROM alertas a WHERE a.id_ws = e.id);"
         };
@@ -751,7 +739,7 @@ void *hilo_alertas_clima(void *arg) {
             }
             sqlite3_finalize(stmt);
             if (ok) {
-                ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0; // la orden al Engine sale con el cambio de estado o no sale
+                ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0; // la orden se guarda junto con el cambio de estado
             }
         }
         if (cantidad > 0 && ok && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
@@ -783,7 +771,7 @@ void *hilo_alertas_clima(void *arg) {
                 }
             }
         } else {
-            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL); // sin cambios (o con un error): se vuelve a mirar en 1 s
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL); // si no hubo cambios o falló, lo vuelvo a mirar en 1 s
         }
         sqlite3_close(db);
     }
@@ -996,7 +984,7 @@ void *hilo_consumidor_kafka(void *arg) {
                 else {
                     char *id_operario = campo1;
                     char *id_estacion = campo2;
-                    int segundos_riego = leer_segundos_riego(campo3); // los fija el operario; si no son válidos, se deniega
+                    int segundos_riego = leer_segundos_riego(campo3); // si los segundos no valen se deniega
                     printf("\n[KAFKA] Peticion de riego recibida: Operario %s -> Estacion %s (%d s)\n", id_operario, id_estacion, segundos_riego);
                     sqlite3 *db = NULL;
                     sqlite3_stmt *stmt = NULL;
@@ -1004,7 +992,7 @@ void *hilo_consumidor_kafka(void *arg) {
                     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
                         sqlite3_busy_timeout(db, 2000);
                         int operario_autorizado = 0;
-                        const char *resultado_fo = NULL; // lo que se contesta al FO, para guardarlo en operarios
+                        const char *resultado_fo = NULL; // lo que le contesto al FO, para guardarlo en operarios
                         int consulta_operario_ok = sqlite3_prepare_v2(db, "SELECT 1 FROM operarios WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK;
                         if (consulta_operario_ok) {
                             sqlite3_bind_text(stmt, 1, id_operario, -1, SQLITE_TRANSIENT);
@@ -1163,7 +1151,7 @@ void *hilo_consumidor_kafka(void *arg) {
     return NULL;
 }
 
-// aplica una orden de Central a una estación o a todas. segundos = duración del riego (solo para la opción 1)
+// aplica una orden de Central a una estación (segundos solo para iniciar riego)
 int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int segundos) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = NULL;
@@ -1171,8 +1159,7 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int
     char info[256];
     int codigo;
 
-    // con una alerta de clima activa no se puede regar ni activar la estación (#34); bloquear a mano quita la
-    // marca del clima (bloqueo_clima = 0) para que al cancelarse la alerta la estación siga bloqueada
+    // con alerta de clima no se puede regar ni activar (#34); si bloqueo a mano quito la marca del clima
     if (opcion == 1) {
         sql = "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = 'CENTRAL', riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
     } else if (opcion == 2) {
@@ -1239,10 +1226,8 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int
     return cambios;
 }
 
-// aplica una orden del mando de Central (1 iniciar riego, 2 bloquear, 3 activar) a una estación o a TODAS.
-// La usan el menú de consola y el panel web; cada estación queda en la auditoría con quién y desde dónde.
-// segundos = duración del riego (solo para la opción 1).
-// Devuelve en cuántas estaciones se ha aplicado (-1 si falla la BD) y deja en total cuántas se eligieron.
+// aplica la orden del menú o del panel a una estación o a TODAS y la apunta en la auditoría
+// devuelve en cuántas se aplicó (-1 si falla la BD) y en total cuántas se eligieron
 int aplicar_orden_central(int opcion, const char *destino, int segundos, const char *id_origen, const char *ip, int *total) {
     const char *acciones[] = {"", "INICIO_RIEGO", "BLOQUEO", "ACTIVACION"};
     const char *nombres[] = {"", "iniciar riego", "bloquear", "activar"};
@@ -1343,7 +1328,7 @@ void *hilo_menu_central(void *arg) {
             destino[strcspn(destino, "\r\n")] = '\0';
 
             int segundos = 0;
-            if (opcion == 1) { // el riego dura lo que diga quien lo pide, igual que cuando lo pide un operario
+            if (opcion == 1) { // el riego dura lo que diga quien lo pide
                 printf("Introduzca los segundos de riego: ");
                 char texto_segundos[32];
                 if (!fgets(texto_segundos, sizeof(texto_segundos), stdin)) {
@@ -1372,7 +1357,7 @@ void *hilo_menu_central(void *arg) {
     return NULL;
 }
 
-// envía el bloque entero aunque write lo mande en varios trozos
+// manda todo aunque write lo envíe a trozos
 void enviar_todo(int cli, const char *datos, size_t largo) {
     size_t enviados = 0;
     while (enviados < largo) {
@@ -1384,7 +1369,7 @@ void enviar_todo(int cli, const char *datos, size_t largo) {
     }
 }
 
-// contesta al navegador con un código HTTP y un JSON
+// responde al navegador con un código http y un json
 void responder_json(int cli, int codigo, const char *cabeceras_extra, const char *json) {
     const char *texto = "OK";
     if (codigo == 400) {
@@ -1416,7 +1401,7 @@ void responder_json(int cli, int codigo, const char *cabeceras_extra, const char
     enviar_todo(cli, json, strlen(json));
 }
 
-// busca una cabecera sin distinguir mayúsculas (X-API-Key es lo mismo que x-api-key) y copia su valor
+// busca una cabecera sin mirar mayúsculas y copia su valor
 int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nombre, char *valor, size_t tam) {
     size_t largo_nombre = strlen(nombre);
     const char *linea = strstr(peticion, "\r\n"); // la primera línea es "MÉTODO RUTA HTTP/1.1"
@@ -1432,7 +1417,7 @@ int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nom
                 largo--;
             }
             if (largo >= tam) {
-                return 0; // demasiado largo: mejor no usarlo que cortarlo
+                return 0; // si es muy largo no lo uso
             }
             memcpy(valor, inicio, largo);
             valor[largo] = '\0';
@@ -1443,8 +1428,8 @@ int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nom
     return 0;
 }
 
-// lee la petición completa: primero las cabeceras y después el cuerpo que anuncia Content-Length.
-// Devuelve los bytes leídos, -1 si el cliente corta o tarda demasiado y -2 si no cabe en el búfer
+// lee la petición entera (cabeceras y el cuerpo según Content-Length)
+// devuelve los bytes leídos, -1 si corta o tarda y -2 si no cabe
 int leer_peticion_http(int cli, char *buf, size_t tam, size_t *fin_cabeceras) {
     size_t total = 0;
     char *fin = NULL;
@@ -1480,7 +1465,7 @@ int leer_peticion_http(int cli, char *buf, size_t tam, size_t *fin_cabeceras) {
     return (int)total;
 }
 
-// busca un campo en un JSON sencillo y devuelve dónde empieza su valor (después de los dos puntos), o NULL
+// devuelve dónde empieza el valor de un campo en un json sencillo (o NULL)
 const char *buscar_valor_json(const char *json, const char *campo) {
     char clave[64];
     snprintf(clave, sizeof(clave), "\"%s\"", campo);
@@ -1497,12 +1482,12 @@ const char *buscar_valor_json(const char *json, const char *campo) {
             }
             return q;
         }
-        p = strstr(p + 1, clave); // ese texto era un valor, no el nombre del campo: sigo buscando
+        p = strstr(p + 1, clave); // eso era un valor y no el campo, sigo buscando
     }
     return NULL;
 }
 
-// saca el texto de un campo de un JSON sencillo, por ejemplo {"accion":"BLOQUEAR","destino":"WS-01"}
+// saca el texto de un campo del json, ej {"accion":"BLOQUEAR"}
 int extraer_texto_json(const char *json, const char *campo, char *valor, size_t tam) {
     const char *q = buscar_valor_json(json, campo);
     if (q == NULL || *q != '"') {
@@ -1518,7 +1503,7 @@ int extraer_texto_json(const char *json, const char *campo, char *valor, size_t 
     return 1;
 }
 
-// saca un número entero de un JSON sencillo, por ejemplo "segundos": 120. Devuelve 1 si lo encuentra
+// saca un entero del json, ej "segundos": 120 (devuelve 1 si lo encuentra)
 int extraer_entero_json(const char *json, const char *campo, long *valor) {
     const char *q = buscar_valor_json(json, campo);
     char *fin = NULL;
@@ -1533,7 +1518,7 @@ int extraer_entero_json(const char *json, const char *campo, long *valor) {
     return 1;
 }
 
-// un ID solo puede tener letras, números, guion y guion bajo (WS-01), igual que en API_Central
+// el ID solo puede tener letras, números, - y _ (igual que en la API)
 int id_valido(const char *id) {
     size_t largo = strlen(id);
     if (largo == 0 || largo > 32) {
@@ -1548,8 +1533,7 @@ int id_valido(const char *id) {
     return 1;
 }
 
-// compara las claves en tiempo constante (con su SHA-256), como mismaClave() de API_Central,
-// para que no se pueda adivinar la clave midiendo lo que tarda la respuesta
+// compara las claves en tiempo constante (con SHA-256) para que no se adivinen por lo que tarda
 int misma_clave(const char *a, const char *b) {
     unsigned char resumen_a[SHA256_DIGEST_LENGTH];
     unsigned char resumen_b[SHA256_DIGEST_LENGTH];
@@ -1558,8 +1542,7 @@ int misma_clave(const char *a, const char *b) {
     return CRYPTO_memcmp(resumen_a, resumen_b, SHA256_DIGEST_LENGTH) == 0;
 }
 
-// IP del navegador para la auditoría. En Railway la conexión llega desde su proxy, así que con
-// TRUST_PROXY se usa la primera IP de X-Forwarded-For (lo mismo que hace API_Central)
+// ip del navegador para la auditoría; en Railway (TRUST_PROXY) se coge de X-Forwarded-For
 void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *ip, size_t tam) {
     char reenviada[512];
     const char *confiar_proxy = getenv("TRUST_PROXY");
@@ -1581,16 +1564,15 @@ void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *
     snprintf(ip, tam, "N/A");
 }
 
-// POST /api/ordenes: las órdenes del menú de Central desde el panel web, porque en Railway Central no tiene
-// teclado. Cuerpo {"accion": "INICIAR_RIEGO" | "BLOQUEAR" | "ACTIVAR", "destino": "WS-01" | "TODAS"}
-// y la clave del panel (variable CLAVE_PANEL) en la cabecera X-API-Key
+// POST /api/ordenes: el menú de Central desde el panel, porque en Railway no hay teclado
+// cuerpo {"accion": INICIAR_RIEGO|BLOQUEAR|ACTIVAR, "destino": ID|TODAS} y la clave en X-API-Key
 void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, const char *ip) {
     const char *clave_panel = getenv("CLAVE_PANEL");
     if (clave_panel == NULL || clave_panel[0] == '\0') {
         responder_json(cli, 503, NULL, "{\"error\":\"El panel no acepta órdenes: falta la variable CLAVE_PANEL en Central\"}");
         return;
     }
-    // autenticación: sin la clave correcta no se acepta ninguna orden y el intento queda en la auditoría
+    // sin la clave correcta no se acepta nada y queda en la auditoría
     char clave[256];
     if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || !misma_clave(clave, clave_panel)) {
         printf("[PANEL WEB] Orden rechazada desde %s: falta la clave o no es válida.\n", ip);
@@ -1619,7 +1601,7 @@ void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, co
         responder_json(cli, 400, NULL, "{\"error\":\"La orden necesita accion (INICIAR_RIEGO, BLOQUEAR o ACTIVAR) y destino (ID de la estación o TODAS)\"}");
         return;
     }
-    // para iniciar un riego hay que decir cuánto dura, como cuando lo pide un operario
+    // para iniciar riego hay que mandar los segundos
     int segundos = 0;
     char texto_segundos[32] = "";
     if (opcion == 1) {
@@ -1644,7 +1626,7 @@ void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, co
         int codigo = 200;
         const char *aviso = "";
         if (aplicadas == 0) {
-            codigo = 409; // existe, pero su estado no permite la orden (por ejemplo, regar una estación ocupada)
+            codigo = 409; // existe pero su estado no deja hacer la orden
             aviso = ",\"error\":\"No se ha aplicado: el estado de la estación no lo permite\"";
         }
         char json[512];
@@ -1660,7 +1642,7 @@ void *atender_cliente_http(void *arg) {
     free(arg);
     char req[8192];
     size_t fin_cabeceras = 0;
-    struct timeval espera = {5, 0}; // si el navegador no acaba de enviar la petición en 5 s, se cierra
+    struct timeval espera = {5, 0}; // si el navegador no termina de mandar en 5 s se cierra
     setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &espera, sizeof(espera));
     int n = leer_peticion_http(cli, req, sizeof(req), &fin_cabeceras);
     if (n == -2) {
@@ -1720,7 +1702,7 @@ void *atender_cliente_http(void *arg) {
                         if (op != NULL) {
                             operario_texto = op;
                         }
-                        // alerta de clima de la estación (#34), o null si no tiene
+                        // alerta de clima (#34) o null
                         char alerta[640] = "null";
                         const char *motivo = (const char *)sqlite3_column_text(stmt, 6);
                         if (motivo != NULL) {
@@ -1841,18 +1823,16 @@ void *hilo_http_panel(void *arg) {
     return NULL;
 }
 
-// clave con la que se cifra lo que se habla con una estación (#26). 0 = hay clave, -1 = no la hay.
-// De momento es la clave de prueba para todas; con la #21 será la clave vigente de esa estación guardada
-// en la BD, y si no se ha autenticado o se le ha revocado, no hay clave y sus mensajes se rechazan
+// clave para cifrar con una estación (#26): 0 si hay clave, -1 si no
+// por ahora es la de prueba para todas, con la #21 será la de cada estación
 int clave_de_estacion(const char *id_ws, unsigned char clave[CLAVE_BYTES]) {
     (void)id_ws;
     clave_de_prueba(clave);
     return 0;
 }
 
-// #26: descifra un mensaje ENC#<id_ws>#<base64> con la clave de esa estación y comprueba que el mensaje de
-// dentro es de esa misma estación (una estación solo puede hablar en su nombre). Deja el texto en claro en
-// mensaje y el ID en id_ws. Devuelve 0 si es válido; si no, lo anota en la auditoría y devuelve -1
+// descifra ENC#<id_ws>#<base64> y comprueba que el mensaje es de esa misma estación (#26)
+// devuelve 0 si vale; si no, lo apunta en la auditoría y devuelve -1
 int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_id, const char *ip) {
     unsigned char clave[CLAVE_BYTES];
     char claro[1024];
@@ -1893,7 +1873,7 @@ int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_
     return 0;
 }
 
-// #26: la respuesta a una estación va cifrada con su clave (ENC#<id_ws>#<base64>)
+// cifra la respuesta a la estación con su clave (#26)
 void cifrar_respuesta_estacion(const char *id_ws, char *respuesta, size_t tam) {
     unsigned char clave[CLAVE_BYTES];
     char texto[512];
@@ -1968,7 +1948,7 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, finalizar);
     signal(SIGCHLD, SIG_IGN);
-    signal(SIGPIPE, SIG_IGN); // si el navegador corta antes de recibir la respuesta, write falla en vez de cerrar Central
+    signal(SIGPIPE, SIG_IGN); // si el navegador corta antes, write da error en vez de tumbar Central
 
     sqlite3 *db_init = NULL;
     if (sqlite3_open("db_data/water_management.db", &db_init) != SQLITE_OK) {
@@ -1992,7 +1972,7 @@ int main(int argc, char *argv[]) {
                              "ultimo_latido INTEGER DEFAULT 0, "
                              "riego_inicio INTEGER DEFAULT NULL, "
                              "riego_fin INTEGER DEFAULT NULL, "
-                             "bloqueo_clima INTEGER DEFAULT 0);" // 1 = parada (o a punto de pararse) por una alerta de clima
+                             "bloqueo_clima INTEGER DEFAULT 0);" // 1 = parada por alerta de clima
                              "CREATE TABLE IF NOT EXISTS operarios ("
                              "id TEXT PRIMARY KEY, "
                              "nombre TEXT, "
@@ -2005,14 +1985,14 @@ int main(int argc, char *argv[]) {
                              "payload TEXT NOT NULL, "
                              "creado INTEGER NOT NULL, "
                              "entregado INTEGER NOT NULL DEFAULT 0);"
-                             // alertas de clima que WM_W crea y borra por API_Central (una por estación)
+                             // alertas que WM_W crea y borra por la API
                              "CREATE TABLE IF NOT EXISTS alertas ("
                              "id_ws TEXT PRIMARY KEY, "
                              "motivo TEXT NOT NULL, "
                              "ciudad TEXT NOT NULL, "
                              "temperatura REAL, "
                              "fecha_hora TEXT NOT NULL);"
-                             // auditoría (#30): los triggers impiden modificar o borrar eventos, solo se añaden
+                             // auditoría (#30): con los triggers no se puede modificar ni borrar
                              "CREATE TABLE IF NOT EXISTS auditoria ("
                              "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                              "fecha_hora TEXT NOT NULL, "
@@ -2061,7 +2041,7 @@ int main(int argc, char *argv[]) {
     if (init_ok && asegurar_columna(db_init, "estaciones", "bloqueo_clima", "INTEGER DEFAULT 0") != 0) {
         init_ok = 0;
     }
-    // última actividad de cada operario (para GET /api/operarios); se añaden si la BD es de antes
+    // última actividad de cada operario (para la API); se añaden si la BD es vieja
     if (init_ok && asegurar_columna(db_init, "operarios", "ultima_peticion", "INTEGER DEFAULT NULL") != 0) {
         init_ok = 0;
     }
@@ -2130,7 +2110,7 @@ int main(int argc, char *argv[]) {
                 close(s_http);
             }
 
-            char *ip_cliente = inet_ntoa(dir_cliente.sin_addr); // IP de la estación, para la auditoría
+            char *ip_cliente = inet_ntoa(dir_cliente.sin_addr); // ip de la estación para la auditoría
 
             recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
             if (recibidos > 0) {
@@ -2138,13 +2118,12 @@ int main(int argc, char *argv[]) {
                 mensaje[strcspn(mensaje, "\r\n")] = '\0';
                 printf("Mensaje TCP recibido [%d]: %s\n", recibidos, mensaje);
 
-                // #26: LATIDO, AVERIA y REPARADO tienen que llegar cifrados (ENC#<id_ws>#<base64>). Solo el
-                // REGISTRO, que es la autenticación (lo sustituye la #21), puede venir en claro
+                // #26: LATIDO, AVERIA y REPARADO tienen que venir cifrados, solo el REGISTRO va en claro (hasta la #21)
                 char id_cifrado[64] = "";
                 int rechazado = 0;
                 if (strncmp(mensaje, "ENC#", 4) == 0) {
                     if (descifrar_trama_estacion(mensaje, sizeof(mensaje), id_cifrado, sizeof(id_cifrado), ip_cliente) != 0) {
-                        rechazado = 1; // no se toca el estado de la estación
+                        rechazado = 1; // no toco el estado de la estación
                         snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Mensaje cifrado no valido\n");
                     }
                 } else if (strncmp(mensaje, "REGISTRO#", 9) != 0) {
@@ -2302,7 +2281,7 @@ int main(int argc, char *argv[]) {
                     snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
                 }
                 if (!rechazado && id_cifrado[0] != '\0') {
-                    cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // se contesta con la misma clave
+                    cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // respondo con la misma clave
                 }
 
                 size_t enviados_respuesta = 0; // bucle por si write no envía la respuesta completa de una vez

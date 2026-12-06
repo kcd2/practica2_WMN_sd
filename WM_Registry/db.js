@@ -2,18 +2,18 @@ const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const fs = require('fs');
 
-// Apunta a la misma BD compartida que Central (../db_data/water_management.db); en Docker o Railway se cambia con DB_PATH
+// la misma BD que Central (../db_data/water_management.db), en Docker o Railway con DB_PATH
 const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'db_data', 'water_management.db');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 const db = new sqlite3.Database(dbPath);
-db.rutaLog = path.join(path.dirname(dbPath), 'auditoria.log'); // la misma copia en fichero que escriben Central y API_Central
+db.rutaLog = path.join(path.dirname(dbPath), 'auditoria.log'); // el mismo fichero de auditoría que Central y API_Central
 
 db.serialize(() => {
   db.run('PRAGMA journal_mode = WAL;');
   db.run('PRAGMA busy_timeout = 3000;');
 
-  // Tabla de estaciones: el mismo esquema que crea WM_Central.c, por si el Registry arranca antes que Central
+  // Tabla de estaciones igual que en WM_Central.c, por si el Registry arranca antes que Central
   db.run(`
     CREATE TABLE IF NOT EXISTS estaciones (
       id TEXT PRIMARY KEY,
@@ -42,7 +42,7 @@ db.serialize(() => {
     );
   `);
 
-  // Auditoría: el mismo esquema que WM_Central.c y API_Central (#30); los triggers impiden modificar o borrar eventos
+  // Auditoría igual que en Central y API_Central (#30), los triggers no dejan modificar ni borrar
   db.run(`
     CREATE TABLE IF NOT EXISTS auditoria (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
