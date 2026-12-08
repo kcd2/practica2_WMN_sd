@@ -1,6 +1,5 @@
 version: '3.8'
 
-
 services:
   broker:
     image: apache/kafka:latest
@@ -25,29 +24,78 @@ services:
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
       CLUSTER_ID: "gTBb85_WRXu6oQgq-brTQw"
 
-# Central
+  # Central
   central:
-      build:
-        context: .
-        dockerfile: Dockerfile
-      command: ["./central_app", "8080", "broker:29092"]
-      ports:
-        - "8080:8080" 
-        - "8081:8081"
-      volumes:
-        - ./db_data:/app/db_data
-      stdin_open: true 
-      tty: true
-      depends_on:
-        - broker
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["./central_app", "8080", "broker:29092"]
+    environment:
+      CLAVE_PANEL: ${CLAVE_PANEL:-}
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - ./db_data:/app/db_data
+    stdin_open: true
+    tty: true
+    depends_on:
+      - broker
 
-# FO
+  # API Central (Release 2 - puerto 3000)
+  api_central:
+    image: node:18-alpine
+    working_dir: /app
+    command: ["node", "API_Central/server.js"]
+    environment:
+      PORT: "3000"
+      DB_PATH: "/app/db_data/water_management.db"
+      CLAVE_WM_W: ${CLAVE_WM_W:-clave_wmw_123}
+      CLAVE_PANEL: ${CLAVE_PANEL:-}
+    ports:
+      - "3000:3000"
+    volumes:
+      - .:/app
+      - ./db_data:/app/db_data
+    depends_on:
+      - central
+
+  # WM_Registry (Release 2 - HTTPS puerto 8443)
+  wm_registry:
+    image: node:18-alpine
+    working_dir: /app/WM_Registry
+    command: ["node", "registry.js"]
+    environment:
+      PORT: "8443"
+      API_CENTRAL_URL: "http://api_central:3000"
+    ports:
+      - "8443:8443"
+    volumes:
+      - .:/app
+    stdin_open: true
+    tty: true
+    depends_on:
+      - api_central
+
+  # WM_W - Weather Control Office (Release 2)
+  wm_w:
+    image: node:18-alpine
+    working_dir: /app/WM_W
+    command: ["node", "weather.js", "http://api_central:3000", "${OPENWEATHER_KEY:-c9815fcfca3fed0c7d87694e85ef5fda}", "${CLAVE_WM_W:-clave_wmw_123}"]
+    volumes:
+      - .:/app
+    stdin_open: true
+    tty: true
+    depends_on:
+      - api_central
+
+  # FO
   fo:
     build:
       context: .
       dockerfile: Dockerfile.FO
-    command: ["./fo_app", "broker:29092", "OP-01", "rutinas.txt"]
-    stdin_open: true 
+    command: ["./fo_app", "broker:29092", "OP-01", "300", "rutinas.txt"]
+    stdin_open: true
     tty: true
     volumes:
       - fo_op01_data:/app/fo_data
@@ -59,7 +107,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.FO
-    command: ["./fo_app", "broker:29092", "OP-02"]
+    command: ["./fo_app", "broker:29092", "OP-02", "300"]
     stdin_open: true
     tty: true
     volumes:
@@ -68,26 +116,24 @@ services:
       - broker
       - central
 
-# Monitor
+  # Monitor
   ws_m:
     build:
       context: .
       dockerfile: Dockerfile.WS_M
-  
-    command: ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"] 
-    stdin_open: true 
+    command: ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"]
+    stdin_open: true
     tty: true
     depends_on:
       - central
 
-# Engine
+  # Engine
   ws_e:
     build:
       context: .
       dockerfile: Dockerfile.WS_E
-
-    command: ["./WM_WS_E", "broker:29092", "ws_m", "5000", "WS-01"] 
-    stdin_open: true 
+    command: ["./WM_WS_E", "broker:29092", "ws_m", "5000", "WS-01"]
+    stdin_open: true
     tty: true
     volumes:
       - engine_ws01_data:/app/engine_data

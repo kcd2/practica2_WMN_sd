@@ -406,21 +406,30 @@ void solicitar_estaciones_disponibles(rd_kafka_t *rk_producer, rd_kafka_topic_t 
 int main(int argc, char *argv[]) {
     setbuf(stdout, NULL);
 
-    if (argc < 3) {
-        fprintf(stderr, "Uso: %s <IP_KAFKA:PUERTO> <ID_OPERADOR> [FICHERO_RUTINAS]\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "Uso: %s <IP_KAFKA:PUERTO> <ID_OPERADOR> <SEGUNDOS_RIEGO> [FICHERO_RUTINAS]\n", argv[0]);
         return 1;
     }
 
     char *brokers = argv[1];
     char *id_operador = argv[2];
+    // el operario decide cuánto dura cada riego que pide (no está fijo en el código); viaja en cada petición
+    char *fin_numero = NULL;
+    long segundos_leidos = strtol(argv[3], &fin_numero, 10);
+    if (fin_numero == argv[3] || *fin_numero != '\0' || segundos_leidos < 1 || segundos_leidos > 86400) {
+        fprintf(stderr, "Error: los segundos de riego tienen que ser un numero entero entre 1 y 86400.\n");
+        return 1;
+    }
+    int segundos_riego = (int)segundos_leidos;
     char *fichero = NULL;
-    if (argc == 4) {
-        fichero = argv[3];
+    if (argc >= 5) {
+        fichero = argv[4];
     }
     char errstr[512];
 
     printf("--- Iniciando Terminal de Operario: %s ---\n", id_operador);
-    printf("Conectando al Broker Kafka: %s\n\n", brokers);
+    printf("Conectando al Broker Kafka: %s\n", brokers);
+    printf("Duracion de cada riego que pida: %d s\n\n", segundos_riego);
 
     rd_kafka_conf_t *conf_prod = rd_kafka_conf_new();
     rd_kafka_conf_set(conf_prod, "bootstrap.servers", brokers, errstr, sizeof(errstr));
@@ -499,7 +508,7 @@ int main(int argc, char *argv[]) {
         // READY = me caí antes de enviar la petición, así que la reenvío; WAITING = ya enviada, solo espero respuesta
         if (strcmp(estado_checkpoint, "READY") == 0) {
             char solicitud_pendiente[256];
-            snprintf(solicitud_pendiente, sizeof(solicitud_pendiente), "%s#%s", id_operador, estacion_pendiente);
+            snprintf(solicitud_pendiente, sizeof(solicitud_pendiente), "%s#%s#%d", id_operador, estacion_pendiente, segundos_riego);
             if (publicar_mensaje(rk_producer, topic_peticiones, solicitud_pendiente) != 0 ||
                 guardar_checkpoint(estacion_pendiente, linea_pendiente, "WAITING") != 0) {
                 fprintf(stderr, "[RECUPERACION] No se pudo reenviar la petición pendiente.\n");
@@ -568,9 +577,9 @@ int main(int argc, char *argv[]) {
             }
 
             char payload[256];
-            snprintf(payload, sizeof(payload), "%s#%s", id_operador, id_estacion);
+            snprintf(payload, sizeof(payload), "%s#%s#%d", id_operador, id_estacion, segundos_riego);
 
-            printf(">> Solicitando riego para: %s...\n", id_estacion);
+            printf(">> Solicitando riego de %d s para: %s...\n", segundos_riego, id_estacion);
 
             linea_checkpoint_actual = numero_linea;
             if (guardar_checkpoint(id_estacion, numero_linea, "READY") != 0) {
@@ -601,7 +610,7 @@ int main(int argc, char *argv[]) {
             printf("[MODO AUTOMATICO] Fichero procesado al 100%%.\n");
         }
     } else {
-        printf("[MODO MANUAL] Escribe un ID para solicitar riego, 'listar' para consultar estaciones o 'salir':\n");
+        printf("[MODO MANUAL] Escribe un ID para solicitar un riego de %d s, 'listar' para consultar estaciones o 'salir':\n", segundos_riego);
         char entrada[128];
         while (1) {
             printf("\nFO-%s > ", id_operador);
@@ -622,7 +631,7 @@ int main(int argc, char *argv[]) {
             }
 
             char payload[256];
-            snprintf(payload, sizeof(payload), "%s#%s", id_operador, entrada);
+            snprintf(payload, sizeof(payload), "%s#%s#%d", id_operador, entrada, segundos_riego);
 
             linea_checkpoint_actual = -1;
             if (guardar_checkpoint(entrada, -1, "READY") != 0) {

@@ -2,5 +2,16 @@
 /db_data/water_management.db-shm
 /db_data/water_management.db-wal
 /db_data/ultima_peticion.txt
+/db_data/auditoria.log
+/ws_data/
 /fo_data/operacion_pendiente.txt
 /engine_data/
+
+node_modules/
+db_data/*.db*
+WM_Registry/certs/*.pem
+
+node_modules/
+db_data/*.db*
+WM_Registry/certs/*.pem
+/.env
