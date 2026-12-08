@@ -43,9 +43,10 @@ services:
         - "3000:3000"
         - "8443:8443"
       volumes:
-        - ./db_data:/app/db_data
+        # la BD en un volumen de Docker: en una carpeta de Windows SQLite va tan lento que Central tarda en contestar los latidos
+        - db_central:/app/db_data
         - ./WM_Registry/certs:/app/WM_Registry/certs
-      stdin_open: true 
+      stdin_open: true
       tty: true
       depends_on:
         - broker
@@ -227,6 +228,7 @@ services:
       - central
 
 volumes:
+  db_central:
   ws01_credencial:
   ws02_credencial:
   ws03_credencial:

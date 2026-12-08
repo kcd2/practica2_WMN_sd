@@ -35,7 +35,7 @@ prompts/prompts.md        Consultas de referencia usadas durante el desarrollo
 
 ### WM_Central
 
-Es el núcleo del sistema. Atiende a los Monitor por sockets TCP (un proceso hijo por conexión, así puede atender a varias estaciones a la vez) y procesa por Kafka las peticiones de los operarios y los eventos de los Engine. Internamente lanza varios hilos: consumidor de Kafka, publicador de mensajes pendientes, vigilancia de latidos, menú y panel HTTP.
+Es el núcleo del sistema. Atiende a los Monitor por sockets TCP (un hilo por conexión, así puede atender a varias estaciones a la vez; con fork el hijo podía quedarse bloqueado dentro de SQLite porque Central ya tiene otros hilos abiertos) y procesa por Kafka las peticiones de los operarios y los eventos de los Engine. Internamente lanza varios hilos: consumidor de Kafka, publicador de mensajes pendientes, vigilancia de latidos, menú y panel HTTP.
 
 Menú de Central:
 
@@ -207,7 +207,7 @@ El escenario se detiene con:
 docker compose down
 ```
 
-La configuración actual de Compose incluye cuatro pares Monitor/Engine (`WS-01`, `WS-02`, `WS-03` y `WS-08`) y dos procesos FO (`OP-01` y `OP-02`). La base de datos de Central se conserva en `db_data/`; FO y Engine usan volúmenes independientes para sus datos locales. `OP-01` arranca en modo automático con `rutinas.txt` y `OP-02` en modo manual, los dos con riegos de 300 s. Para empezar de cero también con los datos locales de FO y Engine se puede usar `docker compose down -v`.
+La configuración actual de Compose incluye cuatro pares Monitor/Engine (`WS-01`, `WS-02`, `WS-03` y `WS-08`) y dos procesos FO (`OP-01` y `OP-02`). La base de datos de Central se conserva en el volumen `db_central` (en una carpeta de Windows SQLite va demasiado lento); FO, Monitor y Engine usan volúmenes independientes para sus datos locales. `OP-01` arranca en modo automático con `rutinas.txt` y `OP-02` en modo manual, los dos con riegos de 300 s. Para empezar de cero también con los datos locales de FO y Engine se puede usar `docker compose down -v`.
 
 ## Configuración
 

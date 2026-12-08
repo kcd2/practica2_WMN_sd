@@ -137,127 +137,212 @@
 
   <script src="config.js"></script>
   <script>
-    const API = window.API_CENTRAL || 'http://localhost:3000';
-    const ESTADOS = ['DISPONIBLE', 'REGANDO', 'FUGA', 'FUERA_SERVICIO', 'DESCONECTADA'];
+    let API = 'http://localhost:3000';
+    if (window.API_CENTRAL) API = window.API_CENTRAL;
 
     // escapa el texto antes de meterlo en el html
-    function esc(valor) {
-      return String(valor ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    function esc(texto) {
+      if (texto == null) return '';
+      return String(texto).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
     // fecha ISO a hora local corta
     function hora(iso) {
       if (!iso) return '—';
-      const d = new Date(iso);
-      return isNaN(d) ? esc(iso) : d.toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'medium' });
+      return new Date(iso).toLocaleString('es-ES');
     }
 
-    // pide una ruta a API_Central
+    function numero(valor) {
+      return Number(valor || 0).toFixed(1);
+    }
+
+    // pide una ruta a API_Central y devuelve el json
     async function pedir(ruta) {
-      const res = await fetch(API + ruta, { cache: 'no-store' });
-      if (!res.ok) throw new Error(`${ruta} respondió ${res.status}`);
-      return res.json();
+      let res = await fetch(API + ruta, { cache: 'no-store' });
+      if (!res.ok) throw new Error(ruta + ' respondió ' + res.status);
+      return await res.json();
     }
 
-    function filaVacia(columnas, texto) {
-      return `<tr><td colspan="${columnas}" class="vacio">${esc(texto)}</td></tr>`;
-    }
-
-    // pinta todo con los datos de la API
-    function pintar(d) {
-      const climaPorWs = Object.fromEntries(d.clima.map((c) => [c.id_ws, c]));
-
-      // avisos: errores de comunicación, estaciones caídas, clima...
-      const avisos = [];
-      for (const e of d.estaciones) {
-        if (e.incidencia) avisos.push([e.incidencia, '']);
-        if (e.claves_revocadas) avisos.push([`Claves de ${e.id} revocadas: fuera de servicio hasta que se autentique de nuevo.`, 'leve']);
-        else if (e.estado === 'DESCONECTADA') avisos.push([`WS ${e.id} no disponible.`, 'leve']);
-        else if (e.estado === 'FUERA_SERVICIO') avisos.push([`WS ${e.id} fuera de servicio${e.alerta ? ` por alerta de clima (${e.alerta.motivo} en ${e.alerta.ciudad})` : ''}.`, 'leve']);
-        else if (e.estado === 'FUGA') avisos.push([`WS ${e.id} con avería (FUGA).`, '']);
+    // avisos de arriba: errores de comunicación, estaciones caídas, clima...
+    function pintarAvisos(estaciones, clima) {
+      let html = '';
+      for (let e of estaciones) {
+        if (e.incidencia) html += '<div class="aviso">' + esc(e.incidencia) + '</div>';
+        if (e.claves_revocadas) {
+          html += '<div class="aviso leve">Claves de ' + esc(e.id) + ' revocadas: fuera de servicio hasta que se autentique de nuevo.</div>';
+        } else if (e.estado == 'DESCONECTADA') {
+          html += '<div class="aviso leve">WS ' + esc(e.id) + ' no disponible.</div>';
+        } else if (e.estado == 'FUERA_SERVICIO') {
+          let motivo = '';
+          if (e.alerta) motivo = ' por alerta de clima (' + esc(e.alerta.motivo) + ' en ' + esc(e.alerta.ciudad) + ')';
+          html += '<div class="aviso leve">WS ' + esc(e.id) + ' fuera de servicio' + motivo + '.</div>';
+        } else if (e.estado == 'FUGA') {
+          html += '<div class="aviso">WS ' + esc(e.id) + ' con avería (FUGA).</div>';
+        }
       }
-      const erroresClima = [...new Set(d.clima.filter((c) => c.error).map((c) => c.error))];
-      for (const error of erroresClima) avisos.push([error, '']);
-      document.getElementById('avisos').innerHTML = avisos.map(([t, c]) => `<div class="aviso ${c}">${esc(t)}</div>`).join('');
+      // el error de OpenWeather solo una vez aunque lo tengan todas las estaciones
+      let erroresVistos = [];
+      for (let c of clima) {
+        if (c.error && !erroresVistos.includes(c.error)) {
+          erroresVistos.push(c.error);
+          html += '<div class="aviso">' + esc(c.error) + '</div>';
+        }
+      }
+      document.getElementById('avisos').innerHTML = html;
+    }
 
-      // recuento por estado
-      document.getElementById('resumen').innerHTML = ESTADOS.map((estado) =>
-        `<div class="cifra"><span>${estado.replace('_', ' ')}</span><strong>${d.estaciones.filter((e) => e.estado === estado).length}</strong></div>`).join('');
+    // cuántas estaciones hay en cada estado
+    function pintarResumen(estaciones) {
+      let estados = ['DISPONIBLE', 'REGANDO', 'FUGA', 'FUERA_SERVICIO', 'DESCONECTADA'];
+      let html = '';
+      for (let estado of estados) {
+        let cuantas = 0;
+        for (let e of estaciones) {
+          if (e.estado == estado) cuantas++;
+        }
+        html += '<div class="cifra"><span>' + estado.replace('_', ' ') + '</span><strong>' + cuantas + '</strong></div>';
+      }
+      document.getElementById('resumen').innerHTML = html;
+    }
 
-      // estaciones
-      document.getElementById('estaciones').innerHTML = d.estaciones.length ? d.estaciones.map((e) => {
-        const c = climaPorWs[e.id];
-        let clima = '<span class="suave">sin datos</span>';
-        if (c && c.error) clima = `<span class="rojo">${esc(c.error)}</span>`;
-        else if (c) clima = `${esc(c.ciudad)} · <span class="num">${Number(c.temperatura).toFixed(1)} ºC</span><br><span class="suave">${esc(c.descripcion || '')}</span>`;
-        if (e.alerta) clima += `<br><span class="estado FUGA">Alerta: ${esc(e.alerta.motivo)}</span>`;
+    function pintarEstaciones(estaciones, clima) {
+      let html = '';
+      for (let e of estaciones) {
+        // clima de esta estación
+        let c = null;
+        for (let x of clima) {
+          if (x.id_ws == e.id) c = x;
+        }
+        let textoClima = '<span class="suave">sin datos</span>';
+        if (c && c.error) textoClima = '<span class="rojo">' + esc(c.error) + '</span>';
+        else if (c) textoClima = esc(c.ciudad) + ' · ' + numero(c.temperatura) + ' ºC<br><span class="suave">' + esc(c.descripcion) + '</span>';
+        if (e.alerta) textoClima += '<br><span class="estado FUGA">Alerta: ' + esc(e.alerta.motivo) + '</span>';
+
         let auth = '<span class="estado DESCONECTADA">Sin autenticar</span>';
         if (e.claves_revocadas) auth = '<span class="estado FUGA">Claves revocadas</span>';
         else if (e.clave_activa) auth = '<span class="estado OK">Autenticada</span>';
-        const registro = e.registrada ? `Sí<br><span class="suave">${hora(e.fecha_registro)}</span>` : '<span class="suave">No</span>';
-        return `<tr>
-          <td><strong>${esc(e.id)}</strong><br><span class="suave">${esc(e.ubicacion)}</span></td>
-          <td><span class="estado ${esc(e.estado)}">${esc(e.estado)}</span>${e.incidencia ? `<br><span class="rojo">${esc(e.incidencia)}</span>` : ''}</td>
-          <td>${registro}</td>
-          <td>${auth}</td>
-          <td class="suave">${esc(e.token)}</td>
-          <td>${clima}</td>
-          <td class="num">${Number(e.caudal || 0).toFixed(1)} L/min<br>${Number(e.volumen || 0).toFixed(1)} L</td>
-          <td>${esc(e.operario || '—')}</td>
-        </tr>`;
-      }).join('') : filaVacia(8, 'No hay estaciones');
 
-      // riegos en curso
-      document.getElementById('riegos').innerHTML = d.riegos.length ? d.riegos.map((r) => `<tr>
-          <td><strong>${esc(r.estacion)}</strong></td><td>${esc(r.operario || '—')}</td>
-          <td class="num">${r.segundos ?? '—'} s</td><td class="num">${Number(r.caudal || 0).toFixed(1)} L/min</td>
-          <td class="num">${Number(r.volumen || 0).toFixed(1)} L</td></tr>`).join('') : filaVacia(5, 'Ningún riego en curso');
+        let registro = '<span class="suave">No</span>';
+        if (e.registrada) registro = 'Sí<br><span class="suave">' + hora(e.fecha_registro) + '</span>';
 
-      // operarios
-      document.getElementById('operarios').innerHTML = d.operarios.length ? d.operarios.map((o) => `<tr>
-          <td><strong>${esc(o.id)}</strong><br><span class="suave">${esc(o.nombre)}</span></td>
-          <td>${esc(o.regando_en || '—')}</td>
-          <td>${o.ultima_estacion ? `${esc(o.ultima_estacion)} · <span class="estado ${o.ultimo_resultado === 'AUTORIZADO' ? 'OK' : 'ERROR'}">${esc(o.ultimo_resultado)}</span><br><span class="suave">${hora(o.ultima_peticion)}</span>` : '<span class="suave">—</span>'}</td>
-        </tr>`).join('') : filaVacia(3, 'No hay operarios');
+        let estado = '<span class="estado ' + esc(e.estado) + '">' + esc(e.estado) + '</span>';
+        if (e.incidencia) estado += '<br><span class="rojo">' + esc(e.incidencia) + '</span>';
 
-      // clima y alertas
-      const alertas = Object.fromEntries(d.alertas.map((a) => [a.id_ws, a]));
-      document.getElementById('clima').innerHTML = d.clima.length ? d.clima.map((c) => `<tr>
-          <td><strong>${esc(c.id_ws)}</strong></td><td>${esc(c.ciudad)}</td>
-          <td class="num">${c.error ? '—' : `${Number(c.temperatura).toFixed(1)} ºC`}</td>
-          <td>${c.error ? `<span class="rojo">${esc(c.error)}</span>` : esc(c.descripcion || '')}</td>
-          <td>${alertas[c.id_ws] ? `<span class="estado FUGA">${esc(alertas[c.id_ws].motivo)}</span><br><span class="suave">desde ${hora(alertas[c.id_ws].fecha_hora)}</span>` : '<span class="estado OK">Sin alerta</span>'}</td>
-          <td class="suave">${hora(c.fecha_hora)}</td></tr>`).join('') : filaVacia(6, 'WM_W todavía no ha enviado el clima');
+        html += '<tr>';
+        html += '<td><strong>' + esc(e.id) + '</strong><br><span class="suave">' + esc(e.ubicacion) + '</span></td>';
+        html += '<td>' + estado + '</td>';
+        html += '<td>' + registro + '</td>';
+        html += '<td>' + auth + '</td>';
+        html += '<td class="suave">' + esc(e.token) + '</td>';
+        html += '<td>' + textoClima + '</td>';
+        html += '<td class="num">' + numero(e.caudal) + ' L/min<br>' + numero(e.volumen) + ' L</td>';
+        html += '<td>' + esc(e.operario || '—') + '</td>';
+        html += '</tr>';
+      }
+      if (html == '') html = '<tr><td colspan="8" class="vacio">No hay estaciones</td></tr>';
+      document.getElementById('estaciones').innerHTML = html;
+    }
 
-      // mensajes de estado
-      document.getElementById('ultimoEvento').textContent = d.central.ultimo_evento ? `Último evento de Central: ${d.central.ultimo_evento}` : '';
-      document.getElementById('auditoria').innerHTML = d.auditoria.length ? d.auditoria.map((a) => `<tr>
-          <td class="num suave">${hora(a.fecha_hora)}</td><td>${esc(a.origen)}${a.id_origen && a.id_origen !== a.origen ? ` · ${esc(a.id_origen)}` : ''}</td>
-          <td class="num">${esc(a.ip || '')}</td><td>${esc(a.accion)}</td><td>${esc(a.recurso || '')}</td>
-          <td><span class="estado ${a.resultado === 'OK' ? 'OK' : 'ERROR'}">${esc(a.resultado)}</span></td>
-          <td>${esc(a.detalle || '')}</td></tr>`).join('') : filaVacia(7, 'Sin eventos');
+    function pintarRiegos(riegos) {
+      let html = '';
+      for (let r of riegos) {
+        html += '<tr><td><strong>' + esc(r.estacion) + '</strong></td><td>' + esc(r.operario || '—') + '</td>';
+        html += '<td class="num">' + esc(r.segundos) + ' s</td><td class="num">' + numero(r.caudal) + ' L/min</td>';
+        html += '<td class="num">' + numero(r.volumen) + ' L</td></tr>';
+      }
+      if (html == '') html = '<tr><td colspan="5" class="vacio">Ningún riego en curso</td></tr>';
+      document.getElementById('riegos').innerHTML = html;
+    }
+
+    function pintarOperarios(operarios) {
+      let html = '';
+      for (let o of operarios) {
+        let ultima = '<span class="suave">—</span>';
+        if (o.ultima_estacion) {
+          let clase = 'ERROR';
+          if (o.ultimo_resultado == 'AUTORIZADO') clase = 'OK';
+          ultima = esc(o.ultima_estacion) + ' · <span class="estado ' + clase + '">' + esc(o.ultimo_resultado) + '</span><br><span class="suave">' + hora(o.ultima_peticion) + '</span>';
+        }
+        html += '<tr><td><strong>' + esc(o.id) + '</strong><br><span class="suave">' + esc(o.nombre) + '</span></td>';
+        html += '<td>' + esc(o.regando_en || '—') + '</td><td>' + ultima + '</td></tr>';
+      }
+      if (html == '') html = '<tr><td colspan="3" class="vacio">No hay operarios</td></tr>';
+      document.getElementById('operarios').innerHTML = html;
+    }
+
+    function pintarClima(clima, alertas) {
+      let html = '';
+      for (let c of clima) {
+        let alerta = null;
+        for (let a of alertas) {
+          if (a.id_ws == c.id_ws) alerta = a;
+        }
+        let temperatura = '—';
+        let tiempo = esc(c.descripcion);
+        if (c.error) tiempo = '<span class="rojo">' + esc(c.error) + '</span>';
+        else temperatura = numero(c.temperatura) + ' ºC';
+        let textoAlerta = '<span class="estado OK">Sin alerta</span>';
+        if (alerta) textoAlerta = '<span class="estado FUGA">' + esc(alerta.motivo) + '</span><br><span class="suave">desde ' + hora(alerta.fecha_hora) + '</span>';
+
+        html += '<tr><td><strong>' + esc(c.id_ws) + '</strong></td><td>' + esc(c.ciudad) + '</td>';
+        html += '<td class="num">' + temperatura + '</td><td>' + tiempo + '</td><td>' + textoAlerta + '</td>';
+        html += '<td class="suave">' + hora(c.fecha_hora) + '</td></tr>';
+      }
+      if (html == '') html = '<tr><td colspan="6" class="vacio">WM_W todavía no ha enviado el clima</td></tr>';
+      document.getElementById('clima').innerHTML = html;
+    }
+
+    function pintarAuditoria(auditoria, central) {
+      let texto = '';
+      if (central.ultimo_evento) texto = 'Último evento de Central: ' + central.ultimo_evento;
+      document.getElementById('ultimoEvento').textContent = texto;
+
+      let html = '';
+      for (let a of auditoria) {
+        let quien = esc(a.origen);
+        if (a.id_origen && a.id_origen != a.origen) quien += ' · ' + esc(a.id_origen);
+        let clase = 'ERROR';
+        if (a.resultado == 'OK') clase = 'OK';
+        html += '<tr><td class="num suave">' + hora(a.fecha_hora) + '</td><td>' + quien + '</td>';
+        html += '<td class="num">' + esc(a.ip) + '</td><td>' + esc(a.accion) + '</td><td>' + esc(a.recurso) + '</td>';
+        html += '<td><span class="estado ' + clase + '">' + esc(a.resultado) + '</span></td><td>' + esc(a.detalle) + '</td></tr>';
+      }
+      if (html == '') html = '<tr><td colspan="7" class="vacio">Sin eventos</td></tr>';
+      document.getElementById('auditoria').innerHTML = html;
     }
 
     // pide todo a la API cada 2 s; si no responde lo dice y lo sigue intentando
     async function actualizar() {
-      const pill = document.getElementById('estadoApi');
+      let pill = document.getElementById('estadoApi');
       try {
-        const [estaciones, riegos, operarios, alertas, clima, auditoria, central] = await Promise.all([
-          pedir('/api/estaciones'), pedir('/api/riegos'), pedir('/api/operarios'), pedir('/api/alertas'),
-          pedir('/api/clima'), pedir('/api/auditoria?limite=25'), pedir('/api/central'),
-        ]);
-        pintar({ estaciones, riegos, operarios, alertas, clima, auditoria, central });
+        let estaciones = await pedir('/api/estaciones');
+        let riegos = await pedir('/api/riegos');
+        let operarios = await pedir('/api/operarios');
+        let alertas = await pedir('/api/alertas');
+        let clima = await pedir('/api/clima');
+        let auditoria = await pedir('/api/auditoria?limite=25');
+        let central = await pedir('/api/central');
+
+        pintarAvisos(estaciones, clima);
+        pintarResumen(estaciones);
+        pintarEstaciones(estaciones, clima);
+        pintarRiegos(riegos);
+        pintarOperarios(operarios);
+        pintarClima(clima, alertas);
+        pintarAuditoria(auditoria, central);
+
         pill.className = 'pill ok';
         pill.textContent = 'API_Central conectada';
-        document.getElementById('hora').textContent = `Actualizado ${new Date().toLocaleTimeString('es-ES')}`;
+        document.getElementById('hora').textContent = 'Actualizado ' + new Date().toLocaleTimeString('es-ES');
       } catch (err) {
         pill.className = 'pill ko';
         pill.textContent = 'API_Central no responde';
-        document.getElementById('avisos').innerHTML = `<div class="aviso">Imposible conectar con API_Central (${esc(API)}). Los datos de abajo pueden estar desactualizados; se reintenta cada 2 s.</div>`;
+        document.getElementById('avisos').innerHTML = '<div class="aviso">Imposible conectar con API_Central (' + esc(API) + '). Los datos de abajo pueden estar desactualizados; se reintenta cada 2 s.</div>';
       }
-      setTimeout(actualizar, 2000);
     }
+
     actualizar();
+    setInterval(actualizar, 2000);
   </script>
 </body>
 </html>

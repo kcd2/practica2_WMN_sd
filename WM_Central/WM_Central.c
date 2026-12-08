@@ -949,11 +949,12 @@ void *hilo_consumidor_kafka(void *arg) {
                 payload[0] = '\0';
             }
 
-            char *campo1 = strtok(payload, "#");
-            char *campo2 = strtok(NULL, "#");
-            char *campo3 = strtok(NULL, "#");
-            char *campo4 = strtok(NULL, "#");
-            char *campo5 = strtok(NULL, "#");
+            char *resto; // strtok_r: los hilos de las estaciones también trocean mensajes a la vez
+            char *campo1 = strtok_r(payload, "#", &resto);
+            char *campo2 = strtok_r(NULL, "#", &resto);
+            char *campo3 = strtok_r(NULL, "#", &resto);
+            char *campo4 = strtok_r(NULL, "#", &resto);
+            char *campo5 = strtok_r(NULL, "#", &resto);
 
             if (campo1 && campo2) {
                 // caso A: Telemetría en tiempo real enviada por WM_WS_E (TELEMETRIA#ID_EST#CAUDAL_LPM#VOLUMEN_L)
@@ -2191,8 +2192,9 @@ int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_
     claro[strcspn(claro, "\r\n")] = '\0';
     snprintf(copia, sizeof(copia), "%s", claro);
     // el id de dentro va en el primer campo (WS-01#INICIO_RIEGO...) o en el segundo (LATIDO#WS-01...)
-    char *primero = strtok(copia, "#");
-    char *segundo = strtok(NULL, "#");
+    char *resto;
+    char *primero = strtok_r(copia, "#", &resto);
+    char *segundo = strtok_r(NULL, "#", &resto);
     if ((primero == NULL || strcmp(primero, id) != 0) && (segundo == NULL || strcmp(segundo, id) != 0)) {
         printf(">>> Mensaje de %s rechazado: habla en nombre de otra estacion <<<\n", id);
         auditar("WS", id, ip, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Posible suplantacion: el mensaje cifrado es de otra estacion");
@@ -2223,17 +2225,207 @@ void cifrar_respuesta_estacion(const char *id_ws, char *respuesta, size_t tam) {
     OPENSSL_cleanse(clave, sizeof(clave));
 }
 
+// datos que le paso al hilo de cada Monitor
+struct conexion_monitor {
+    int socket;
+    char ip[INET_ADDRSTRLEN];
+};
+
+// atiende la conexión de un Monitor en su propio hilo
+// antes era un proceso hijo con fork, pero al hacer fork con otros hilos usando SQLite
+// el hijo podía quedarse bloqueado para siempre y el Monitor no recibía respuesta
+void *atender_monitor(void *arg) {
+    struct conexion_monitor *conexion = (struct conexion_monitor *)arg;
+    int s2 = conexion->socket;
+    char ip_cliente[INET_ADDRSTRLEN]; // ip de la estación para la auditoría
+    snprintf(ip_cliente, sizeof(ip_cliente), "%s", conexion->ip);
+    free(conexion);
+
+    char mensaje[1024], respuesta[1024];
+    int recibidos;
+    char *tipo_mensaje, *id_estacion, *ubicacion;
+    char *resto; // para strtok_r (strtok no se puede usar desde varios hilos a la vez)
+
+
+    recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
+    if (recibidos > 0) {
+        mensaje[recibidos] = '\0';
+        mensaje[strcspn(mensaje, "\r\n")] = '\0';
+        printf("Mensaje TCP recibido [%d]: %s\n", recibidos, mensaje);
+
+        // LATIDO, AVERIA y REPARADO tienen que venir cifrados con la clave de la estación
+        // AUTH va cifrado con la clave sacada del token del Registry
+        char id_cifrado[64] = "";
+        int rechazado = 0; // 1 = ya tengo la respuesta y no hay que procesar nada más
+        if (strncmp(mensaje, "ENC#", 4) == 0) {
+            int descifrado = descifrar_trama_estacion(mensaje, sizeof(mensaje), id_cifrado, sizeof(id_cifrado), ip_cliente);
+            if (descifrado == -2) {
+                rechazado = 1; // no toco el estado de la estación
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#CLAVE_REVOCADA\n");
+            } else if (descifrado != 0) {
+                rechazado = 1;
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#NO_COMPRENSIBLE\n");
+            }
+        } else if (strncmp(mensaje, "AUTH#", 5) == 0) {
+            char *id_auth = mensaje + 5;
+            char *datos_auth = strchr(id_auth, '#');
+            if (datos_auth != NULL && datos_auth != id_auth && datos_auth - id_auth < 64) {
+                *datos_auth = '\0';
+                autenticar_estacion(id_auth, datos_auth + 1, ip_cliente, respuesta, sizeof(respuesta));
+            } else {
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
+            }
+            rechazado = 1; // la respuesta ya está hecha
+        } else {
+            char copia[1024];
+            snprintf(copia, sizeof(copia), "%s", mensaje);
+            strtok_r(copia, "#", &resto);
+            const char *quien = strtok_r(NULL, "#", &resto);
+            if (quien == NULL) {
+                quien = "";
+            }
+            rechazado = 1;
+            printf(">>> Mensaje sin cifrar rechazado (%s) <<<\n", ip_cliente);
+            auditar("WS", quien, ip_cliente, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensaje sin cifrar rechazado");
+            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Los mensajes tienen que ir cifrados\n");
+        }
+
+        tipo_mensaje = strtok_r(mensaje, "#", &resto);
+        id_estacion = strtok_r(NULL, "#", &resto);
+        ubicacion = strtok_r(NULL, "#", &resto);
+
+        if (!rechazado && tipo_mensaje != NULL && id_estacion != NULL) {
+            if (strcmp(tipo_mensaje, "LATIDO") == 0) { // cada latido actualiza ultimo_latido y saca a la estación de DESCONECTADA
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    const char *estado_latido = "OK";
+                    if (ubicacion != NULL && strcmp(ubicacion, "FUGA") == 0) {
+                        estado_latido = "FUGA";
+                    }
+                    if (strcmp(estado_latido, "FUGA") == 0) {
+                        int fuga = registrar_averia_central(db, id_estacion, "FUGA");
+                        if (fuga >= 0) {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
+                        } else {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo guardar la fuga\n");
+                        }
+                        if (fuga == 1) {
+                            auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", "El latido del Monitor avisa de FUGA");
+                        }
+                    } else {
+                        // miro si estaba desconectada para avisar de que vuelve
+                        int volvia = 0;
+                        sqlite3_stmt *stmt_antes = NULL;
+                        if (sqlite3_prepare_v2(db, "SELECT 1 FROM estaciones WHERE id = ? AND estado = 'DESCONECTADA';", -1, &stmt_antes, NULL) == SQLITE_OK) {
+                            sqlite3_bind_text(stmt_antes, 1, id_estacion, -1, SQLITE_TRANSIENT);
+                            volvia = sqlite3_step(stmt_antes) == SQLITE_ROW;
+                        }
+                        sqlite3_finalize(stmt_antes);
+                        if (volvia) {
+                            printf(">>> WS %s conectada: vuelven a llegar sus latidos <<<\n", id_estacion);
+                            auditar("WS", id_estacion, ip_cliente, "CAMBIO_ESTADO", id_estacion, "OK", "Vuelven a llegar latidos: sale de DESCONECTADA");
+                        }
+                        sqlite3_stmt *stmt = NULL;
+                        const char *sql_latido = "UPDATE estaciones SET ultimo_latido = CAST(strftime('%s','now') AS INTEGER), estado = CASE WHEN estado = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN operario IS NOT NULL THEN 'REGANDO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' WHEN estado = 'FUGA' THEN 'DISPONIBLE' ELSE estado END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ?;";
+                        if (sqlite3_prepare_v2(db, sql_latido, -1, &stmt, NULL) == SQLITE_OK) {
+                            sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
+                            if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0) {
+                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
+                            } else {
+                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
+                            }
+                        } else {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al procesar latido\n");
+                        }
+                        sqlite3_finalize(stmt);
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else if (strcmp(tipo_mensaje, "AVERIA") == 0) { // el Monitor avisa de fuga o de Engine caído; la estación pasa a FUGA y se avisa al FO si estaba regando
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    const char *causa = ubicacion;
+                    if (causa == NULL || causa[0] == '\0') {
+                        causa = "FUGA";
+                    }
+                    int fuga = registrar_averia_central(db, id_estacion, causa);
+                    if (fuga >= 0) {
+                        char info[256];
+                        snprintf(info, sizeof(info), "Alerta TCP: Estación %s reporta %s", id_estacion, causa);
+                        guardar_ultima_peticion(info);
+                        printf(">>> BD: Estacion %s reporta %s <<<\n", id_estacion, causa);
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Incidencia registrada\n");
+                        if (fuga == 1) {
+                            char detalle[128];
+                            snprintf(detalle, sizeof(detalle), "Averia avisada por el Monitor: %s", causa);
+                            auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", detalle);
+                        }
+                    } else {
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la incidencia\n");
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else if (strcmp(tipo_mensaje, "REPARADO") == 0) {
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    if (registrar_reparacion_central(db, id_estacion) == 0) {
+                        char info[256];
+                        snprintf(info, sizeof(info), "Aviso TCP: Estación %s REPARADA (DISPONIBLE)", id_estacion);
+                        guardar_ultima_peticion(info);
+                        printf(">>> BD: Estacion %s reporta que ha sido REPARADA (estado -> DISPONIBLE) <<<\n", id_estacion);
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion actualizada a DISPONIBLE\n");
+                        auditar("WS", id_estacion, ip_cliente, "REPARACION", id_estacion, "OK", "El Monitor avisa de que la estacion esta reparada");
+                    } else {
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la reparacion\n");
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else {
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Comando no reconocido\n");
+            }
+        } else if (!rechazado) {
+            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
+        }
+        if (!rechazado && id_cifrado[0] != '\0') {
+            cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // respondo con la misma clave
+        }
+
+        size_t enviados_respuesta = 0; // bucle por si write no envía la respuesta completa de una vez
+        size_t longitud_respuesta = strlen(respuesta);
+        while (enviados_respuesta < longitud_respuesta) {
+            ssize_t enviados = write(s2, respuesta + enviados_respuesta,
+                                     longitud_respuesta - enviados_respuesta);
+            if (enviados <= 0) {
+                break;
+            }
+            enviados_respuesta += (size_t)enviados;
+        }
+    }
+
+    close(s2);
+    return NULL;
+}
+
 // inicializa la base de datos, Kafka y los hilos de Central
 int main(int argc, char *argv[]) {
     setbuf(stdout, NULL);
 
     struct sockaddr_in dir_servidor, dir_cliente;
     unsigned int long_dir_cliente;
-    int s2, proceso;
+    int s2;
     int opt = 1;
-    char mensaje[1024], respuesta[1024];
-    int recibidos;
-    char *tipo_mensaje, *id_estacion, *ubicacion;
 
     if (argc < 3) {
         fprintf(stderr, "Uso: %s <PUERTO> <IP_KAFKA> [PUERTO_HTTP]\n", argv[0]);
@@ -2467,189 +2659,18 @@ int main(int argc, char *argv[]) {
         s2 = accept(s, (struct sockaddr *)&dir_cliente, &long_dir_cliente);
         if (s2 == -1) { continue; }
 
-        proceso = fork(); // un proceso hijo por conexión: Central atiende a varios Monitores a la vez (servidor concurrente)
-        if (proceso == -1) { perror("Error al crear proceso"); close(s2); continue; }
-
-        if (proceso == 0) {
-            close(s);
-            if (s_http != -1) {
-                close(s_http);
-            }
-
-            char *ip_cliente = inet_ntoa(dir_cliente.sin_addr); // ip de la estación para la auditoría
-
-            recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
-            if (recibidos > 0) {
-                mensaje[recibidos] = '\0';
-                mensaje[strcspn(mensaje, "\r\n")] = '\0';
-                printf("Mensaje TCP recibido [%d]: %s\n", recibidos, mensaje);
-
-                // LATIDO, AVERIA y REPARADO tienen que venir cifrados con la clave de la estación
-                // AUTH va cifrado con la clave sacada del token del Registry
-                char id_cifrado[64] = "";
-                int rechazado = 0; // 1 = ya tengo la respuesta y no hay que procesar nada más
-                if (strncmp(mensaje, "ENC#", 4) == 0) {
-                    int descifrado = descifrar_trama_estacion(mensaje, sizeof(mensaje), id_cifrado, sizeof(id_cifrado), ip_cliente);
-                    if (descifrado == -2) {
-                        rechazado = 1; // no toco el estado de la estación
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#CLAVE_REVOCADA\n");
-                    } else if (descifrado != 0) {
-                        rechazado = 1;
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#NO_COMPRENSIBLE\n");
-                    }
-                } else if (strncmp(mensaje, "AUTH#", 5) == 0) {
-                    char *id_auth = mensaje + 5;
-                    char *datos_auth = strchr(id_auth, '#');
-                    if (datos_auth != NULL && datos_auth != id_auth && datos_auth - id_auth < 64) {
-                        *datos_auth = '\0';
-                        autenticar_estacion(id_auth, datos_auth + 1, ip_cliente, respuesta, sizeof(respuesta));
-                    } else {
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
-                    }
-                    rechazado = 1; // la respuesta ya está hecha
-                } else {
-                    char copia[1024];
-                    snprintf(copia, sizeof(copia), "%s", mensaje);
-                    strtok(copia, "#");
-                    const char *quien = strtok(NULL, "#");
-                    if (quien == NULL) {
-                        quien = "";
-                    }
-                    rechazado = 1;
-                    printf(">>> Mensaje sin cifrar rechazado (%s) <<<\n", ip_cliente);
-                    auditar("WS", quien, ip_cliente, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensaje sin cifrar rechazado");
-                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Los mensajes tienen que ir cifrados\n");
-                }
-
-                tipo_mensaje = strtok(mensaje, "#");
-                id_estacion = strtok(NULL, "#");
-                ubicacion = strtok(NULL, "#");
-
-                if (!rechazado && tipo_mensaje != NULL && id_estacion != NULL) {
-                    if (strcmp(tipo_mensaje, "LATIDO") == 0) { // cada latido actualiza ultimo_latido y saca a la estación de DESCONECTADA
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            const char *estado_latido = "OK";
-                            if (ubicacion != NULL && strcmp(ubicacion, "FUGA") == 0) {
-                                estado_latido = "FUGA";
-                            }
-                            if (strcmp(estado_latido, "FUGA") == 0) {
-                                int fuga = registrar_averia_central(db, id_estacion, "FUGA");
-                                if (fuga >= 0) {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
-                                } else {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo guardar la fuga\n");
-                                }
-                                if (fuga == 1) {
-                                    auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", "El latido del Monitor avisa de FUGA");
-                                }
-                            } else {
-                                // miro si estaba desconectada para avisar de que vuelve
-                                int volvia = 0;
-                                sqlite3_stmt *stmt_antes = NULL;
-                                if (sqlite3_prepare_v2(db, "SELECT 1 FROM estaciones WHERE id = ? AND estado = 'DESCONECTADA';", -1, &stmt_antes, NULL) == SQLITE_OK) {
-                                    sqlite3_bind_text(stmt_antes, 1, id_estacion, -1, SQLITE_TRANSIENT);
-                                    volvia = sqlite3_step(stmt_antes) == SQLITE_ROW;
-                                }
-                                sqlite3_finalize(stmt_antes);
-                                if (volvia) {
-                                    printf(">>> WS %s conectada: vuelven a llegar sus latidos <<<\n", id_estacion);
-                                    auditar("WS", id_estacion, ip_cliente, "CAMBIO_ESTADO", id_estacion, "OK", "Vuelven a llegar latidos: sale de DESCONECTADA");
-                                }
-                                sqlite3_stmt *stmt = NULL;
-                                const char *sql_latido = "UPDATE estaciones SET ultimo_latido = CAST(strftime('%s','now') AS INTEGER), estado = CASE WHEN estado = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN operario IS NOT NULL THEN 'REGANDO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' WHEN estado = 'FUGA' THEN 'DISPONIBLE' ELSE estado END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ?;";
-                                if (sqlite3_prepare_v2(db, sql_latido, -1, &stmt, NULL) == SQLITE_OK) {
-                                    sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
-                                    if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0) {
-                                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
-                                    } else {
-                                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
-                                    }
-                                } else {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al procesar latido\n");
-                                }
-                                sqlite3_finalize(stmt);
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else if (strcmp(tipo_mensaje, "AVERIA") == 0) { // el Monitor avisa de fuga o de Engine caído; la estación pasa a FUGA y se avisa al FO si estaba regando
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            const char *causa = ubicacion;
-                            if (causa == NULL || causa[0] == '\0') {
-                                causa = "FUGA";
-                            }
-                            int fuga = registrar_averia_central(db, id_estacion, causa);
-                            if (fuga >= 0) {
-                                char info[256];
-                                snprintf(info, sizeof(info), "Alerta TCP: Estación %s reporta %s", id_estacion, causa);
-                                guardar_ultima_peticion(info);
-                                printf(">>> BD: Estacion %s reporta %s <<<\n", id_estacion, causa);
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Incidencia registrada\n");
-                                if (fuga == 1) {
-                                    char detalle[128];
-                                    snprintf(detalle, sizeof(detalle), "Averia avisada por el Monitor: %s", causa);
-                                    auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", detalle);
-                                }
-                            } else {
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la incidencia\n");
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else if (strcmp(tipo_mensaje, "REPARADO") == 0) {
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            if (registrar_reparacion_central(db, id_estacion) == 0) {
-                                char info[256];
-                                snprintf(info, sizeof(info), "Aviso TCP: Estación %s REPARADA (DISPONIBLE)", id_estacion);
-                                guardar_ultima_peticion(info);
-                                printf(">>> BD: Estacion %s reporta que ha sido REPARADA (estado -> DISPONIBLE) <<<\n", id_estacion);
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion actualizada a DISPONIBLE\n");
-                                auditar("WS", id_estacion, ip_cliente, "REPARACION", id_estacion, "OK", "El Monitor avisa de que la estacion esta reparada");
-                            } else {
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la reparacion\n");
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else {
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Comando no reconocido\n");
-                    }
-                } else if (!rechazado) {
-                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
-                }
-                if (!rechazado && id_cifrado[0] != '\0') {
-                    cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // respondo con la misma clave
-                }
-
-                size_t enviados_respuesta = 0; // bucle por si write no envía la respuesta completa de una vez
-                size_t longitud_respuesta = strlen(respuesta);
-                while (enviados_respuesta < longitud_respuesta) {
-                    ssize_t enviados = write(s2, respuesta + enviados_respuesta,
-                                             longitud_respuesta - enviados_respuesta);
-                    if (enviados <= 0) {
-                        break;
-                    }
-                    enviados_respuesta += (size_t)enviados;
-                }
-            }
-
+        // cada Monitor en su propio hilo: Central atiende a varios a la vez (servidor concurrente)
+        struct conexion_monitor *conexion = malloc(sizeof(struct conexion_monitor));
+        if (conexion == NULL) { close(s2); continue; }
+        conexion->socket = s2;
+        snprintf(conexion->ip, sizeof(conexion->ip), "%s", inet_ntoa(dir_cliente.sin_addr));
+        pthread_t hilo_monitor;
+        if (pthread_create(&hilo_monitor, NULL, atender_monitor, conexion) != 0) {
             close(s2);
-            exit(0);
-        } else {
-            close(s2);
+            free(conexion);
+            continue;
         }
+        pthread_detach(hilo_monitor);
     }
     close(s);
     return 0;

@@ -656,6 +656,7 @@ int autenticar_central(void)
     long codigo = peticion_registry("POST", "/token", "{}", &respuesta);
     if (codigo == 403) {
         fprintf(stderr, "[MONITOR] WM_Registry deniega la autenticacion: %s no esta registrada.\n", id_estacion);
+        unlink(ruta_credencial); // mi credencial ya no vale, así en el siguiente intento me doy de alta otra vez
         return -1;
     } else if (codigo == 401) {
         fprintf(stderr, "[MONITOR] WM_Registry deniega la autenticacion: la credencial no es valida.\n");
