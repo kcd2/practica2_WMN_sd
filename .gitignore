@@ -9,3 +9,4 @@
 /.env
 node_modules/
 /WM_Registry/certs/*.pem
+/WM_W/openweather_key.txt

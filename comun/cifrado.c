@@ -2,6 +2,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include "cifrado.h"
 
 // usamos AES-256-GCM: es el estándar, es rápido y la etiqueta detecta si cambian el mensaje (MITM)
@@ -129,7 +130,7 @@ int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const c
     return resultado;
 }
 
-// clave fija de prueba hasta la #21
-void clave_de_prueba(unsigned char clave[CLAVE_BYTES]) {
-    memcpy(clave, "clave-de-prueba-WaterManagement!", CLAVE_BYTES); // 32 bytes justos
+// saco una clave aes del token con sha-256, así el token nunca viaja por el socket
+void clave_de_token(const char *token, unsigned char clave[CLAVE_BYTES]) {
+    SHA256((const unsigned char *)token, strlen(token), clave); // sha-256 da 32 bytes justos
 }

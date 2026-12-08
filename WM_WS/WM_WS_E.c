@@ -11,6 +11,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <librdkafka/rdkafka.h>
+#include <openssl/crypto.h>
+#include "../comun/cifrado.h"
 
 char *kafka_broker;
 char *monitor_ip;
@@ -32,6 +34,21 @@ char ruta_outbox_engine[256];
 char ruta_estado_engine[256];
 pthread_mutex_t mutex_outbox_engine = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t mutex_estado_engine = PTHREAD_MUTEX_INITIALIZER;
+unsigned char clave_engine[CLAVE_BYTES]; // la clave que Central le dio al Monitor, me llega en cada ping
+int tiene_clave = 0;
+
+// copia la clave actual, 0 si la hay
+int copiar_clave(unsigned char clave[CLAVE_BYTES]) {
+    int hay;
+    pthread_mutex_lock(&mutex_estado_engine);
+    hay = tiene_clave;
+    memcpy(clave, clave_engine, CLAVE_BYTES);
+    pthread_mutex_unlock(&mutex_estado_engine);
+    if (hay) {
+        return 0;
+    }
+    return -1;
+}
 
 // guarda el estado del riego para poder recuperarlo después
 int guardar_estado_riego(const char *estado, double volumen, int segundos) {
@@ -171,9 +188,24 @@ void *hilo_publicador_engine(void *arg) {
             usleep(200000); // reviso la cola cada 0,2 s para que la telemetría llegue antes
             continue;
         }
+        // todo lo que mando a Central va cifrado con la clave de la estación; sin clave espero
+        unsigned char clave[CLAVE_BYTES];
+        char datos[900];
+        char cifrado[1024];
+        if (copiar_clave(clave) != 0) {
+            sleep(1);
+            continue;
+        }
+        int n_cifrado = cifrar(clave, id_estacion, payload, datos, sizeof(datos));
+        OPENSSL_cleanse(clave, sizeof(clave));
+        if (n_cifrado < 0) {
+            sleep(1);
+            continue;
+        }
+        snprintf(cifrado, sizeof(cifrado), "ENC#%s#%s", id_estacion, datos);
         error_entrega_engine = 0;
         int producido = rd_kafka_produce(topic, RD_KAFKA_PARTITION_UA, RD_KAFKA_MSG_F_COPY,
-                                         payload, strlen(payload), NULL, 0, NULL);
+                                         cifrado, strlen(cifrado), NULL, 0, NULL);
         int vaciado = RD_KAFKA_RESP_ERR__FAIL;
         if (producido == 0) {
             vaciado = rd_kafka_flush(producer, 5000);
@@ -360,22 +392,50 @@ void *hilo_conexion_monitor(void *arg)
             }
 
             buffer[n] = '\0';
+            buffer[strcspn(buffer, "\r\n")] = '\0';
+            // el ping es <PING|DETENER_FUGA|RESTABLECER>#<CENTRAL_OK|CENTRAL_KO>#<clave en base64|SIN_CLAVE>
+            char *comando = strtok(buffer, "#");
+            char *estado_central = strtok(NULL, "#");
+            char *clave_b64 = strtok(NULL, "#");
+            int central_antes;
             pthread_mutex_lock(&mutex_estado_engine);
-            if (strstr(buffer, "CENTRAL_KO") != NULL) { // el Monitor me dice en cada ping si Central está viva; sin Central no acepto riegos nuevos
+            central_antes = central_estado_recibido ? central_disponible : -1;
+            if (estado_central != NULL && strcmp(estado_central, "CENTRAL_KO") == 0) { // el Monitor me dice en cada ping si Central está viva; sin Central no acepto riegos nuevos
                 central_disponible = 0;
                 central_estado_recibido = 1;
-            } else if (strstr(buffer, "CENTRAL_OK") != NULL) {
+            } else if (estado_central != NULL && strcmp(estado_central, "CENTRAL_OK") == 0) {
                 central_disponible = 1;
                 central_estado_recibido = 1;
             }
+            int central_ahora = central_disponible;
             pthread_mutex_unlock(&mutex_estado_engine);
-            if (strstr(buffer, "DETENER_FUGA") != NULL)
+            if (central_antes != central_ahora && estado_central != NULL) {
+                if (central_ahora) {
+                    printf("[ENGINE] WM_Central disponible.\n");
+                } else {
+                    printf("[ENGINE] Imposible conectar con WM_Central (me lo dice el Monitor): no acepto riegos nuevos.\n");
+                }
+            }
+            // la clave que Central le dio al Monitor al autenticarse
+            unsigned char clave_nueva[64];
+            if (clave_b64 != NULL && strcmp(clave_b64, "SIN_CLAVE") != 0 &&
+                base64_decodificar(clave_b64, clave_nueva, sizeof(clave_nueva)) == CLAVE_BYTES) {
+                pthread_mutex_lock(&mutex_estado_engine);
+                if (!tiene_clave || memcmp(clave_engine, clave_nueva, CLAVE_BYTES) != 0) {
+                    memcpy(clave_engine, clave_nueva, CLAVE_BYTES);
+                    tiene_clave = 1;
+                    printf("[ENGINE] Clave de cifrado recibida del Monitor.\n");
+                }
+                pthread_mutex_unlock(&mutex_estado_engine);
+            }
+            OPENSSL_cleanse(clave_nueva, sizeof(clave_nueva));
+            if (comando != NULL && strcmp(comando, "DETENER_FUGA") == 0)
             {
                 pthread_mutex_lock(&mutex_estado_engine);
                 estado_fuga = 1;
                 pthread_mutex_unlock(&mutex_estado_engine);
             }
-            else if (strstr(buffer, "RESTABLECER") != NULL)
+            else if (comando != NULL && strcmp(comando, "RESTABLECER") == 0)
             {
                 pthread_mutex_lock(&mutex_estado_engine);
                 estado_fuga = 0;
@@ -668,6 +728,16 @@ void *hilo_consumidor_kafka(void *arg)
     char group_id[128];
     snprintf(group_id, sizeof(group_id), "grupo_engine_%s", id_estacion);
 
+    // sin clave no puedo leer las órdenes: espero a que el Monitor se autentique y me la pase
+    unsigned char clave[CLAVE_BYTES];
+    if (copiar_clave(clave) != 0) {
+        printf("[ENGINE] Esperando la clave de la estacion (el Monitor tiene que autenticarse en WM_Central)...\n");
+        while (copiar_clave(clave) != 0) {
+            sleep(1);
+        }
+    }
+    OPENSSL_cleanse(clave, sizeof(clave));
+
     rd_kafka_conf_t *conf = rd_kafka_conf_new();
     rd_kafka_conf_set(conf, "bootstrap.servers", kafka_broker, errstr, sizeof(errstr));
     rd_kafka_conf_set(conf, "group.id", group_id, errstr, sizeof(errstr));
@@ -697,10 +767,26 @@ void *hilo_consumidor_kafka(void *arg)
 
         if (!msg->err && msg->payload)
         {
-            char payload[512];
-            snprintf(payload, sizeof(payload), "%.*s", (int)msg->len, (char *)msg->payload);
+            char recibido[1024];
+            char payload[512] = "";
+            char prefijo[160];
+            snprintf(recibido, sizeof(recibido), "%.*s", (int)msg->len, (char *)msg->payload);
+            recibido[strcspn(recibido, "\r\n")] = '\0';
+            // las órdenes vienen cifradas: ENC#<id>#<base64>; solo leo las mías
+            snprintf(prefijo, sizeof(prefijo), "ENC#%s#", id_estacion);
+            if (strncmp(recibido, prefijo, strlen(prefijo)) == 0) {
+                unsigned char clave[CLAVE_BYTES];
+                if (copiar_clave(clave) != 0 ||
+                    descifrar(clave, id_estacion, recibido + strlen(prefijo), payload, sizeof(payload)) < 0) {
+                    printf("[ENGINE] Mensajes con WM_Central no comprensibles (la clave no coincide): orden descartada.\n");
+                    payload[0] = '\0';
+                }
+                OPENSSL_cleanse(clave, sizeof(clave));
+            } else if (strncmp(recibido, id_estacion, strlen(id_estacion)) == 0 && recibido[strlen(id_estacion)] == '#') {
+                printf("[ENGINE] Orden sin cifrar descartada (no viene de WM_Central): %s\n", recibido);
+            }
 
-            if (strstr(payload, id_estacion) != NULL)
+            if (payload[0] != '\0' && strstr(payload, id_estacion) != NULL)
             {
                 if (strstr(payload, "INICIAR_RIEGO") != NULL)
                 {

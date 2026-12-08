@@ -49,8 +49,55 @@ app.param('id', (req, res, next, id) => {
   next();
 });
 
+// la credencial no se guarda en claro, solo su hash
+function hashCredencial(credencial) {
+  return crypto.createHash('sha256').update(credencial).digest('hex');
+}
+
+// compara en tiempo constante para que no se adivine por lo que tarda
+function mismaClave(a, b) {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+// clave de alta (X-API-Key) que tienen las estaciones y quien administra (Postman...)
+function esAdministrador(req) {
+  const clave = process.env.CLAVE_REGISTRY;
+  return Boolean(clave) && mismaClave(req.get('X-API-Key') || '', clave);
+}
+
+// credencial que manda la estación en Authorization: Bearer <credencial>
+function credencialDe(req) {
+  const cabecera = req.get('Authorization') || '';
+  return cabecera.startsWith('Bearer ') ? cabecera.slice(7).trim() : '';
+}
+
+// el alta solo la puede pedir quien tenga la clave de alta
+function soloConClaveAlta(req, res, next) {
+  if (!esAdministrador(req)) {
+    registrarAuditoria(req.params.id, ipCliente(req), 'AUTENTICACION_FALLIDA', 'ERROR', `${req.method} ${req.originalUrl} sin clave de alta válida`);
+    return res.status(401).json({ error: 'Falta la cabecera X-API-Key o la clave no es válida' });
+  }
+  next();
+}
+
+// consultar o dar de baja: la propia estación con su credencial o quien tenga la clave de alta
+function soloEstacionOAdministrador(req, res, next) {
+  if (esAdministrador(req)) return next();
+  const credencial = credencialDe(req);
+  db.get('SELECT token_registro FROM credenciales WHERE id_ws = ? AND registrada = 1', [req.params.id], (err, row) => {
+    if (err) return next(err);
+    if (!credencial || !row || !mismaClave(hashCredencial(credencial), row.token_registro)) {
+      registrarAuditoria(req.params.id, ipCliente(req), 'AUTENTICACION_FALLIDA', 'ERROR', `${req.method} ${req.originalUrl} sin credencial válida`);
+      return res.status(401).json({ error: 'Hace falta la credencial de la estación (Authorization: Bearer) o la clave de alta' });
+    }
+    next();
+  });
+}
+
 // 1. POST /registry/estaciones/:id -> Alta de estación y generación de credencial (crear = POST)
-app.post('/registry/estaciones/:id', (req, res) => {
+app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res) => {
   const id = req.params.id;
   const ubicacion = req.body && typeof req.body.ubicacion === 'string' ? req.body.ubicacion.trim() : '';
   const ip = ipCliente(req);
@@ -72,7 +119,7 @@ app.post('/registry/estaciones/:id', (req, res) => {
     db.run(
       `INSERT OR REPLACE INTO credenciales (id_ws, ubicacion, token_registro, clave_aes, registrada, fecha_registro)
        VALUES (?, ?, ?, NULL, 1, ?)`,
-      [id, ubicacion, credencial, ahora],
+      [id, ubicacion, hashCredencial(credencial), ahora], // guardo el hash, la credencial solo la tiene la estación
       (errInsert) => {
         if (errInsert) return res.status(500).json({ error: 'No se pudo guardar la credencial' });
 
@@ -97,7 +144,7 @@ app.post('/registry/estaciones/:id', (req, res) => {
 });
 
 // 2. GET /registry/estaciones/:id -> Consultar si está registrada
-app.get('/registry/estaciones/:id', (req, res) => {
+app.get('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res) => {
   const id = req.params.id;
   db.get('SELECT id_ws, ubicacion, registrada FROM credenciales WHERE id_ws = ? AND registrada = 1', [id], (err, row) => {
     if (err) return res.status(500).json({ error: 'Error interno de base de datos' });
@@ -111,8 +158,8 @@ app.get('/registry/estaciones/:id', (req, res) => {
   });
 });
 
-// 3. DELETE /registry/estaciones/:id -> Baja de estación
-app.delete('/registry/estaciones/:id', (req, res) => {
+// 3. DELETE /registry/estaciones/:id -> Baja de estación (también borra su clave, así Central ya no la acepta)
+app.delete('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res) => {
   const id = req.params.id;
   const ip = ipCliente(req);
 
@@ -128,6 +175,33 @@ app.delete('/registry/estaciones/:id', (req, res) => {
 
       registrarAuditoria(id, ip, 'BAJA_REGISTRY', 'OK', `Estación ${id} dada de baja en WM_Registry`);
       return res.status(200).json({ mensaje: `Baja hecha para ${id}` });
+    });
+  });
+});
+
+// 4. POST /registry/estaciones/:id/token -> token caducable para autenticarse en Central
+// la estación manda su credencial; si no está registrada se le deniega
+app.post('/registry/estaciones/:id/token', (req, res, next) => {
+  const id = req.params.id;
+  const ip = ipCliente(req);
+  const credencial = credencialDe(req);
+  db.get('SELECT token_registro FROM credenciales WHERE id_ws = ? AND registrada = 1', [id], (err, row) => {
+    if (err) return next(err);
+    if (!row) {
+      registrarAuditoria(id, ip, 'AUTENTICACION_FALLIDA', 'ERROR', `${id} no está registrada: autenticación denegada`);
+      return res.status(403).json({ error: 'Estación no registrada: autenticación denegada' });
+    }
+    if (!credencial || !mismaClave(hashCredencial(credencial), row.token_registro)) {
+      registrarAuditoria(id, ip, 'AUTENTICACION_FALLIDA', 'ERROR', `Credencial no válida para ${id}`);
+      return res.status(401).json({ error: 'Credencial no válida' });
+    }
+    const segundos = Number(process.env.TOKEN_SEGUNDOS) || 120; // el token caduca a los 2 min y solo vale una vez
+    const token = crypto.randomBytes(24).toString('hex');
+    const caduca = Math.floor(Date.now() / 1000) + segundos;
+    db.run('UPDATE credenciales SET token = ?, token_caduca = ? WHERE id_ws = ?', [token, caduca, id], (errToken) => {
+      if (errToken) return next(errToken);
+      registrarAuditoria(id, ip, 'AUTENTICACION_OK', 'OK', `Token para Central emitido (caduca en ${segundos} s)`);
+      res.status(201).json({ id, token, caduca: new Date(caduca * 1000).toISOString() });
     });
   });
 });
@@ -163,3 +237,4 @@ if (process.env.REGISTRY_SIN_TLS === '1') {
     console.log(`[WM_Registry] Servidor HTTPS escuchando en https://0.0.0.0:${PORT}`);
   });
 }
+if (!process.env.CLAVE_REGISTRY) console.log('[WM_Registry] Aviso: falta CLAVE_REGISTRY, nadie podrá dar altas');

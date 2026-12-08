@@ -27,6 +27,11 @@ db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS alertas (
     id_ws TEXT PRIMARY KEY, motivo TEXT NOT NULL, ciudad TEXT NOT NULL,
     temperatura REAL, fecha_hora TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS clima (
+    id_ws TEXT PRIMARY KEY, ciudad TEXT, temperatura REAL, descripcion TEXT, error TEXT, fecha_hora TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS credenciales (
+    id_ws TEXT PRIMARY KEY, ubicacion TEXT NOT NULL, token_registro TEXT NOT NULL, clave_aes TEXT DEFAULT NULL,
+    registrada INTEGER DEFAULT 1, fecha_registro INTEGER NOT NULL, token TEXT DEFAULT NULL, token_caduca INTEGER DEFAULT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS auditoria (
     id INTEGER PRIMARY KEY AUTOINCREMENT, fecha_hora TEXT NOT NULL, origen TEXT NOT NULL,
     id_origen TEXT, ip TEXT, accion TEXT NOT NULL, recurso TEXT, resultado TEXT NOT NULL, detalle TEXT)`);
@@ -115,6 +120,11 @@ function estacionJSON(fila) {
   if (fila.alerta_motivo) {
     alerta = { motivo: fila.alerta_motivo, ciudad: fila.alerta_ciudad, temperatura: fila.alerta_temperatura };
   }
+  // del token solo digo si hay uno pendiente y cuándo caduca, nunca el valor
+  let token = 'sin token';
+  if (fila.token_caduca && fila.token_caduca * 1000 > Date.now()) token = `pendiente de usar (caduca ${fecha(fila.token_caduca)})`;
+  else if (fila.token_caduca) token = 'caducado';
+  else if (fila.clave_activa) token = 'usado: autenticada en Central';
   return {
     id: fila.id,
     ubicacion: fila.ubicacion,
@@ -123,15 +133,20 @@ function estacionJSON(fila) {
     volumen: fila.volumen,
     operario: fila.operario,
     ultimo_latido: fecha(fila.ultimo_latido),
-    registrada: null, // pendiente de la tabla del Registry (#22)
-    clave_activa: null, // pendiente de las claves de Central (#21), la clave nunca se devuelve
+    registrada: Boolean(fila.registrada), // dada de alta en WM_Registry
+    fecha_registro: fecha(fila.fecha_registro),
+    clave_activa: Boolean(fila.clave_activa), // la clave nunca se devuelve
+    claves_revocadas: Boolean(fila.bloqueo_clave),
+    token,
+    incidencia: fila.incidencia || null, // error de comunicación (p. ej. claves que no coinciden)
     alerta,
   };
 }
 
 const SQL_ESTACIONES = `SELECT e.id, e.ubicacion, e.estado, e.caudal, e.volumen, e.operario, e.ultimo_latido,
+  e.bloqueo_clave, e.incidencia, c.registrada, c.fecha_registro, c.token_caduca, c.clave_aes IS NOT NULL AS clave_activa,
   a.motivo AS alerta_motivo, a.ciudad AS alerta_ciudad, a.temperatura AS alerta_temperatura
-  FROM estaciones e LEFT JOIN alertas a ON a.id_ws = e.id`;
+  FROM estaciones e LEFT JOIN alertas a ON a.id_ws = e.id LEFT JOIN credenciales c ON c.id_ws = e.id`;
 
 const app = express();
 if (process.env.TRUST_PROXY) app.set('trust proxy', 1); // en Railway, para ver la ip real y no la del proxy
@@ -140,6 +155,7 @@ app.use(express.json());
 // el Front está en otro dominio, le dejo leer las respuestas
 app.use((req, res, next) => {
   res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'no-store'); // el Front siempre quiere el estado de ahora
   next();
 });
 
@@ -228,6 +244,34 @@ app.delete('/api/alertas/:id', soloWMW, async (req, res) => {
   res.json({ mensaje: 'Alerta cancelada', id_ws: req.params.id });
 });
 
+// GET /api/clima -> último clima de cada estación que mandó WM_W (o el error si no pudo consultarlo)
+app.get('/api/clima', async (req, res) => {
+  res.json(await consultar('SELECT id_ws, ciudad, temperatura, descripcion, error, fecha_hora FROM clima ORDER BY id_ws'));
+});
+
+// PUT /api/clima/:id -> WM_W actualiza el clima de una estación cada 4 s (modificar = PUT)
+// cuerpo {ciudad, temperatura, descripcion} o {ciudad, error} si OpenWeather no responde
+app.put('/api/clima/:id', soloWMW, async (req, res) => {
+  const { ciudad, temperatura, descripcion, error } = req.body || {};
+  const conError = textoValido(error);
+  if (!textoValido(ciudad) || (!conError && (typeof temperatura !== 'number' || !Number.isFinite(temperatura)))) {
+    return res.status(400).json({ error: 'El cuerpo tiene que ser {"ciudad", "temperatura", "descripcion"} o {"ciudad", "error"}' });
+  }
+  const estacion = await consultar('SELECT 1 FROM estaciones WHERE id = ?', [req.params.id]);
+  if (estacion.length === 0) return res.status(404).json({ error: 'La estación no existe' });
+  const clima = {
+    id_ws: req.params.id,
+    ciudad: ciudad.trim(),
+    temperatura: conError ? null : temperatura,
+    descripcion: conError || !textoValido(descripcion) ? null : descripcion.trim(),
+    error: conError ? error.trim() : null,
+    fecha_hora: ahoraISO(),
+  };
+  await ejecutar(`INSERT OR REPLACE INTO clima (id_ws, ciudad, temperatura, descripcion, error, fecha_hora)
+    VALUES (?, ?, ?, ?, ?, ?)`, [clima.id_ws, clima.ciudad, clima.temperatura, clima.descripcion, clima.error, clima.fecha_hora]);
+  res.json(clima);
+});
+
 // GET /api/auditoria?limite=50&resultado=ERROR -> últimos eventos (el más nuevo primero)
 app.get('/api/auditoria', async (req, res) => {
   const limite = req.query.limite === undefined ? 50 : Number(req.query.limite);
@@ -242,6 +286,13 @@ app.get('/api/auditoria', async (req, res) => {
     FROM auditoria WHERE (? IS NULL OR resultado = ?) ORDER BY id DESC LIMIT ?`,
   [resultado ?? null, resultado ?? null, limite]);
   res.json(filas);
+});
+
+// GET /api/central -> último evento que apuntó Central (mensaje de estado para el Front)
+app.get('/api/central', (req, res) => {
+  fs.readFile(path.join(path.dirname(RUTA_BD), 'ultima_peticion.txt'), 'utf8', (err, texto) => {
+    res.json({ ultimo_evento: err ? null : texto.trim() });
+  });
 });
 
 // cualquier otra ruta da 404

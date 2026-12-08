@@ -65,6 +65,12 @@ int main(void) {
               base64_decodificar(clave_b64, clave_vuelta, sizeof(clave_vuelta)) == CLAVE_BYTES &&
               memcmp(clave, clave_vuelta, CLAVE_BYTES) == 0);
 
+    unsigned char clave_t1[CLAVE_BYTES];
+    unsigned char clave_t2[CLAVE_BYTES];
+    clave_de_token("token-a", clave_t1);
+    clave_de_token("token-b", clave_t2);
+    comprobar("dos tokens distintos dan claves distintas", memcmp(clave_t1, clave_t2, CLAVE_BYTES) != 0);
+
     if (fallos == 0) {
         printf("\nTodas las pruebas OK\n");
         return 0;

@@ -41,6 +41,9 @@ db.serialize(() => {
       fecha_registro INTEGER NOT NULL
     );
   `);
+  // token caducable que el Monitor le enseña a Central para autenticarse (si la tabla es vieja las añado)
+  db.run('ALTER TABLE credenciales ADD COLUMN token TEXT DEFAULT NULL', () => {});
+  db.run('ALTER TABLE credenciales ADD COLUMN token_caduca INTEGER DEFAULT NULL', () => {});
 
   // Auditoría igual que en Central y API_Central (#30), los triggers no dejan modificar ni borrar
   db.run(`

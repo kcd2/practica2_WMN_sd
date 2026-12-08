@@ -1,0 +1,4 @@
+WS-01#Alicante,ES
+WS-02#Madrid,ES
+WS-03#Valencia,ES
+WS-08#Murcia,ES

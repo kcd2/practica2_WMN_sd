@@ -23,7 +23,7 @@ int cifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char
 int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char *base64,
               char *salida, int tam_salida);
 
-// TEMPORAL hasta la #21: la misma clave para todas, solo para probar
-void clave_de_prueba(unsigned char clave[CLAVE_BYTES]);
+// clave de 32 bytes sacada del token del Registry (sha-256), solo para la autenticación con Central
+void clave_de_token(const char *token, unsigned char clave[CLAVE_BYTES]);
 
 #endif

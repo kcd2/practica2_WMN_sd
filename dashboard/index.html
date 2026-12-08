@@ -295,6 +295,7 @@
               <option value="INICIAR_RIEGO">Iniciar riego</option>
               <option value="BLOQUEAR">Bloquear (fuera de servicio)</option>
               <option value="ACTIVAR">Activar</option>
+              <option value="REVOCAR">Revocar claves (fuera de servicio)</option>
             </select>
           </label>
           <label class="field">
@@ -344,7 +345,7 @@
     const previousStatus = new Map(); // último estado conocido de cada estación
     const changedAt = new Map(); // momento en el que cambió de estado cada estación
     let lastUpdate = 0; // momento de la última respuesta correcta de Central
-    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar' };
+    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar', REVOCAR: 'Revocar claves' };
     let stationOptionsKey = ''; // estaciones que hay ahora en el desplegable del mando
 
     // escapa caracteres especiales antes de mostrarlos como texto.
@@ -583,6 +584,9 @@
       if (action === 'BLOQUEAR') {
         return `${target} bloqueada: queda fuera de servicio.`;
       }
+      if (action === 'REVOCAR') {
+        return `Claves de ${target} revocadas: queda fuera de servicio hasta que su Monitor se autentique.`;
+      }
       return `${target} activada.`;
     }
 
@@ -595,7 +599,10 @@
         return `${target} no puede regar ahora: tiene que estar disponible y sin alerta de clima.`;
       }
       if (action === 'ACTIVAR') {
-        return `${target} no se puede activar: no está fuera de servicio o tiene una alerta de clima.`;
+        return `${target} no se puede activar: no está fuera de servicio, tiene una alerta de clima o las claves revocadas.`;
+      }
+      if (action === 'REVOCAR') {
+        return `${target} no tiene claves que revocar (no está autenticada).`;
       }
       return `Central no ha podido aplicar la orden en ${target}.`;
     }

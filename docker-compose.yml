@@ -30,14 +30,21 @@ services:
       build:
         context: .
         dockerfile: Dockerfile
-      command: ["./central_app", "8080", "broker:29092"]
+      # en el mismo contenedor arrancan también API_Central (3000) y WM_Registry (8443, https)
+      command: ["8080", "broker:29092"]
       environment:
         CLAVE_PANEL: ${CLAVE_PANEL:-}
+        CLAVE_WM_W: ${CLAVE_WM_W:-}
+        CLAVE_FRONT: ${CLAVE_FRONT:-}
+        CLAVE_REGISTRY: ${CLAVE_REGISTRY:-}
       ports:
-        - "8080:8080" 
+        - "8080:8080"
         - "8081:8081"
+        - "3000:3000"
+        - "8443:8443"
       volumes:
         - ./db_data:/app/db_data
+        - ./WM_Registry/certs:/app/WM_Registry/certs
       stdin_open: true 
       tty: true
       depends_on:
@@ -77,6 +84,13 @@ services:
       dockerfile: Dockerfile.WS_M
   
     command: ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"] 
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws01_credencial:/app/ws_data
     stdin_open: true 
     tty: true
     depends_on:
@@ -102,6 +116,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5001", "WS-02", "Jardin Norte"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws02_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -125,6 +146,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5002", "WS-03", "Parque Sur"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws03_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -148,6 +176,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5008", "WS-08", "Jardin Este"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws08_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -166,7 +201,36 @@ services:
       - broker
       - ws_m_08
 
+# WM_W (clima) y Front (panel que lee API_Central)
+  wm_w:
+    build:
+      context: .
+      dockerfile: Dockerfile.WM_W
+    environment:
+      API_CENTRAL_URL: http://central:3000
+      CLAVE_WM_W: ${CLAVE_WM_W:-}
+      OPENWEATHER_KEY: ${OPENWEATHER_KEY:-}
+    stdin_open: true
+    tty: true
+    depends_on:
+      - central
+
+  front:
+    build:
+      context: .
+      dockerfile: Dockerfile.Front
+    environment:
+      API_CENTRAL_URL: http://localhost:3000
+    ports:
+      - "8082:8082"
+    depends_on:
+      - central
+
 volumes:
+  ws01_credencial:
+  ws02_credencial:
+  ws03_credencial:
+  ws08_credencial:
   fo_op01_data:
   fo_op02_data:
   engine_ws01_data:

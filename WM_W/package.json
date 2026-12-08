@@ -1,0 +1,10 @@
+{
+  "name": "wm_w",
+  "version": "1.0.0",
+  "description": "WM_W: clima de OpenWeather y alertas para Central (WaterManagement, release 2)",
+  "main": "wm_w.js",
+  "scripts": {
+    "start": "node wm_w.js"
+  },
+  "license": "ISC"
+}

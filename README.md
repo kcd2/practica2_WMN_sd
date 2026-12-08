@@ -4,7 +4,7 @@ Práctica de Sistemas Distribuidos (curso 26/27, Universidad de Alicante) realiz
 
 Sistema distribuido para simular y supervisar una red de estaciones de riego. Está compuesto por una Central, aplicaciones de operario (FO) y dos procesos por estación: Monitor (WS_M) y Engine (WS_E). Central almacena el estado de la red en SQLite; los componentes intercambian peticiones y eventos mediante Apache Kafka y sockets TCP. Todo el código está escrito en C.
 
-![Arquitectura](arquitectura_watermanagement.png)
+![Arquitectura](arquitectura_release2.png)
 
 ## Estructura del repositorio
 
@@ -149,23 +149,27 @@ Monitor → Central (Central contesta `STATUS#OK#...` o `STATUS#ERROR#...`):
 
 | Mensaje | Uso |
 |---|---|
-| `REGISTRO#<id>#<ubicación>` | Alta de la estación; se rechaza si el ID no está en `estaciones.txt` |
+| `AUTH#<id>#<datos>` | Autenticación con el token del Registry; Central responde con la clave de la estación |
 | `LATIDO#<id>#OK` / `LATIDO#<id>#FUGA` | Latido cada segundo |
 | `AVERIA#<id>#FUGA` / `AVERIA#<id>#ENGINE_DESCONECTADO` | Avería detectada |
 | `REPARADO#<id>` | La estación vuelve a estar bien |
 
-Salvo el `REGISTRO`, que es la autenticación de la estación, todos estos mensajes y las respuestas de Central viajan cifrados con AES-256-GCM: `ENC#<id>#<base64(IV + mensaje cifrado + etiqueta)>`. El ID va en claro para que Central sepa con qué clave descifrar, pero también está protegido por la etiqueta. Central rechaza, sin tocar el estado de la estación, lo que llega sin cifrar, lo que no se puede descifrar (clave incorrecta o mensaje modificado) y un mensaje que habla en nombre de otra estación, y lo anota en la auditoría con la IP. De momento todas las estaciones usan una clave de prueba (`clave_de_prueba()` en `comun/cifrado.c`); cuando esté la autenticación, cada estación recibirá la suya.
+Autenticación: el Monitor se da de alta en WM_Registry por HTTPS (`POST /registry/estaciones/<id>` con la clave de alta en `X-API-Key`) y guarda la credencial que le devuelve (el Registry solo guarda su hash). Para autenticarse en Central pide un token caducable (`POST /registry/estaciones/<id>/token` con `Authorization: Bearer <credencial>`; dura `TOKEN_SEGUNDOS`, 120 s por defecto, y sirve una sola vez). Una estación no registrada recibe `403`. Con el token manda a Central `AUTH#<id>#<datos>`, donde los datos son `AUTH#<id>` cifrado con una clave sacada del token (SHA-256), así el token no viaja por el socket. Si el token es suyo y no ha caducado, Central genera una clave AES-256 aleatoria, distinta para cada estación, la guarda en la tabla `credenciales` (nunca en el código) y se la devuelve cifrada con la clave del token.
 
-Monitor ↔ Engine (socket local): el Monitor envía `PING`, `DETENER_FUGA` o `RESTABLECER` seguido de `#CENTRAL_OK` o `#CENTRAL_KO`, y el Engine responde `OK` o `KO`.
+Todos los demás mensajes y las respuestas de Central viajan cifrados con AES-256-GCM y la clave de la estación: `ENC#<id>#<base64(IV + mensaje cifrado + etiqueta)>`. Elegimos AES-256-GCM porque es el estándar actual, es rápido y la etiqueta detecta cualquier cambio en el mensaje (protege contra MITM); DES está roto, 3DES es lento y CBC/CTR no detectan modificaciones. El ID va en claro para que Central sepa con qué clave descifrar, pero también está protegido por la etiqueta. Central rechaza, sin tocar el estado de la estación, lo que llega sin cifrar, lo que no se puede descifrar y un mensaje que habla en nombre de otra estación, y lo anota en la auditoría con la IP. Si las claves no coinciden (opción 6 del Monitor), Central muestra `Imposible conectar con WS X. Mensajes no comprensibles.`, el Monitor y el Engine `Mensajes con WM_Central no comprensibles` y el Front el aviso; todo se recupera solo al volver a la clave buena.
+
+Monitor ↔ Engine (socket local): el Monitor envía `PING`, `DETENER_FUGA` o `RESTABLECER`, después `#CENTRAL_OK` o `#CENTRAL_KO` y la clave de la estación en base64 (o `SIN_CLAVE`); el Engine responde `OK` o `KO`. El Engine no lee órdenes hasta tener la clave.
 
 ### Mensajes por Kafka
 
 | Topic | Mensaje | Emisor |
 |---|---|---|
-| `wm_peticiones` | `<op>#<ws>#<segundos>` (petición de riego), `<op>#LISTAR` | FO |
+| `wm_peticiones` | `<op>#<ws>#<segundos>#<ip_fo>` (petición de riego), `<op>#LISTAR#<ip_fo>` | FO |
 | `wm_peticiones` | `TELEMETRIA#<ws>#<caudal>#<volumen>`, `FIN_RIEGO#<ws>#<volumen>#<segundos>#<causa>`, `<ws>#INICIO_RIEGO#MANUAL_WS` | Engine |
 | `wm_ordenes_ws` | `<ws>#INICIAR_RIEGO#<op>#<segundos>`, `<ws>#FUERA_SERVICIO#DETENER_RIEGO`, `<ws>#ACTIVAR_ESTACION`, `<ws>#ALERTA_CLIMA` | Central |
 | `wm_respuestas_fo` | `<op>#<ws>#AUTORIZADO`, `DENEGADO`, `ERROR_NO_EXISTE`, `ERROR_OPERARIO`, `ERROR_AVERIA`, `TELEMETRIA`, `FIN_RIEGO`, `LISTA` y `LISTA_FIN` | Central |
+
+Los mensajes del Engine y las órdenes de Central van cifrados como `ENC#<ws>#<base64>` con la clave de esa estación (en la tabla están en claro solo para explicar su contenido). Los del FO van sin cifrar, como pide el enunciado, pero llevan la IP del FO (variable `FO_IP` o la de su interfaz de red) para la auditoría.
 
 ## Tiempos principales
 
@@ -225,7 +229,7 @@ En Ubuntu hacen falta `gcc`, `librdkafka-dev`, `libsqlite3-dev`, `libssl-dev` y 
 ```bash
 gcc -o central_app WM_Central/WM_Central.c comun/cifrado.c -lsqlite3 -lrdkafka -lpthread -lcrypto
 gcc -o WM_WS_M WM_WS/WM_WS_M.c comun/cifrado.c -lpthread -lcurl -lcrypto
-gcc -o WM_WS_E WM_WS/WM_WS_E.c -lrdkafka -lpthread
+gcc -o WM_WS_E WM_WS/WM_WS_E.c comun/cifrado.c -lrdkafka -lpthread -lcrypto
 gcc -o fo_app WM_FO/WM_FO.c -lrdkafka
 ```
 
@@ -286,13 +290,34 @@ En la nube, Central necesita dos accesos: el puerto TCP al que se conectan los M
 
 En el servicio de Central de Railway hay que definir las variables `CLAVE_PANEL` (la clave del *Mando de Central*) y `TRUST_PROXY=1`, para que la auditoría guarde la IP real del navegador y no la del proxy de Railway. El panel se abre con el dominio HTTPS que da Railway, así que la clave viaja cifrada.
 
-## Release 2 (en desarrollo)
+## Release 2
 
-Este mismo repositorio se ampliará con la segunda parte de la práctica:
+Módulos nuevos:
 
-- WM_Registry: alta y baja de estaciones mediante una API REST por HTTPS.
-- Autenticación de las estaciones en Central y clave de cifrado propia para cada estación, con opción para revocarla.
-- Cifrado de los mensajes entre Central y las estaciones.
-- Registro de auditoría de los eventos en Central.
-- API_Central y un Front web que la consulte.
-- WM_W: consulta del clima en OpenWeather para suspender el riego con heladas o lluvia.
+- `WM_Registry/` (Node + Express, HTTPS): alta (`POST`), consulta (`GET`), baja (`DELETE`) y token (`POST .../token`). El alta pide la clave `CLAVE_REGISTRY` en `X-API-Key`; consultar y dar de baja, la credencial de la estación o esa clave. Se puede usar desde Postman.
+- `API_Central/` (Node + Express): `GET /api/estaciones`, `/api/estaciones/:id`, `/api/operarios`, `/api/riegos`, `/api/alertas`, `/api/clima`, `/api/auditoria`, `/api/central`; WM_W crea y cancela alertas con `POST`/`DELETE /api/alertas/:id` y manda el clima con `PUT /api/clima/:id`, siempre con `CLAVE_WM_W` en `X-API-Key`.
+- `WM_W/` (Node, sin librerías): cada 4 s consulta OpenWeather para la ciudad de cada estación (`WM_W/ciudades.txt`, `WS-01#Alicante,ES`). Bajo 0 ºC o con lluvia crea una alerta y, cuando el clima vuelve a ser bueno, la cancela. El fichero se vuelve a leer en cada vuelta y también se cambia desde su menú, sin reiniciar nada. La API key va en `WM_W/openweather_key.txt` (no se sube), en `OPENWEATHER_KEY` o se pone desde el menú.
+- `Front/` (Node, sin librerías): página que pide todo a API_Central cada 2 s (estaciones con registro, autenticación, token, clima y alertas, riegos, operarios, errores y auditoría). Se pueden abrir tantas pantallas como se quiera.
+
+Cambios en los módulos de la Release 1:
+
+- Central: autenticación con token y clave por estación (tabla `credenciales`), opción 4 del menú (o `REVOCAR` en el panel) para revocar las claves de una estación, que queda `FUERA_SERVICIO` hasta que su Monitor se autentique de nuevo. Cifra las órdenes de Kafka y descifra lo que manda el Engine. Auditoría de autenticaciones, peticiones del FO con su IP, fugas, reparaciones, desconexiones, bloqueos, alertas, revocaciones y mensajes rechazados.
+- Monitor: al arrancar se da de alta si no tiene credencial y se autentica. Menú nuevo: 3 alta, 4 baja, 5 autenticarse en Central, 6 cambiar o restaurar la clave solo en la estación (para probar el error de claves). Variables: `REGISTRY_URL`, `REGISTRY_CA` (certificado del Registry) y `REGISTRY_CLAVE` (clave de alta).
+- Engine: recibe la clave del Monitor, descifra las órdenes y cifra lo que publica.
+- FO: añade su IP a cada petición.
+
+Variables de la parte cloud (en `.env` para Compose o en Railway): `CLAVE_PANEL`, `CLAVE_WM_W`, `CLAVE_FRONT`, `CLAVE_REGISTRY`, `TOKEN_SEGUNDOS` (opcional) y `REGISTRY_SIN_TLS=1` en Railway (allí el HTTPS lo pone su proxy). El `Dockerfile` de Central arranca con `iniciar_nube.sh` Central, API_Central y WM_Registry en el mismo contenedor (comparten el SQLite); si API_Central o el Registry se caen se relanzan solos y Central sigue regando.
+
+En Compose: API_Central en `http://localhost:3000`, Registry en `https://localhost:8443` (si no hay certificado, se genera al arrancar en `WM_Registry/certs/`) y Front en `http://localhost:8082`. Para el laboratorio:
+
+```bash
+docker build -f Dockerfile.WM_W -t wm_w .
+docker build -f Dockerfile.Front -t wm_front .
+docker run -it -e API_CENTRAL_URL=<url_api_central> -e CLAVE_WM_W=<clave> -e OPENWEATHER_KEY=<key> wm_w
+docker run -it --name wsm1 --network wm_red -v wsm1_data:/app/ws_data -v <ruta>/cert.pem:/app/cert.pem \
+  -e REGISTRY_URL=https://<host_registry>:8443 -e REGISTRY_CA=/app/cert.pem -e REGISTRY_CLAVE=<clave> \
+  wm_ws_m ./WM_WS_M <host_central> <puerto_central> 5000 WS-01 "Parque Principal"
+docker run -it -e FO_IP=<ip_del_pc> -v fo1_data:/app/fo_data wm_fo ./fo_app <host_kafka:puerto> OP-01 300
+```
+
+Contra el Registry de Railway no hace falta `REGISTRY_CA`, porque su certificado lo firma una CA pública.
