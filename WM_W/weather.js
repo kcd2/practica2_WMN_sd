@@ -2,13 +2,13 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 
-// Parámetros por línea de comandos: node weather.js <URL_API_CENTRAL> <API_KEY_OPENWEATHER> [CLAVE_WMW]
-const API_CENTRAL = process.argv[2] || process.env.API_CENTRAL || 'http://localhost:8080';
+// Uso: node weather.js <URL_API_CENTRAL> <API_KEY_OPENWEATHER> <CLAVE_WM_W>
+const API_CENTRAL = process.argv[2] || process.env.API_CENTRAL || 'http://localhost:3000';
 const OPENWEATHER_KEY = process.argv[3] || process.env.OPENWEATHER_KEY || '';
-const WMW_SECRET = process.argv[4] || process.env.WMW_SECRET || 'clave_secreta_wmw';
+const CLAVE_WM_W = process.argv[4] || process.env.CLAVE_WM_W || 'clave_wmw_123';
 
 if (!OPENWEATHER_KEY) {
-  console.error('Uso: node weather.js <URL_API_CENTRAL> <API_KEY_OPENWEATHER> [CLAVE_WMW]');
+  console.error('Uso: node weather.js <URL_API_CENTRAL> <API_KEY_OPENWEATHER> [CLAVE_WM_W]');
   process.exit(1);
 }
 
@@ -31,7 +31,7 @@ async function comprobarClima() {
       }
 
       const data = await resp.json();
-      const temp = data.main.temp;
+      const temp = Number(data.main.temp);
       const condicion = data.weather && data.weather[0] ? data.weather[0].main : 'Clear';
       const hayRiesgo = temp < 0 || ['Rain', 'Drizzle', 'Thunderstorm', 'Snow'].includes(condicion);
 
@@ -54,14 +54,14 @@ async function comprobarClima() {
 async function enviarAlertaCentral(idWs, ciudad, temperatura, motivo) {
   try {
     const resp = await fetch(`${API_CENTRAL}/api/alertas/${idWs}`, {
-      method: 'PUT',
+      method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': WMW_SECRET
+        'X-API-Key': CLAVE_WM_W
       },
       body: JSON.stringify({ motivo, ciudad, temperatura })
     });
-    console.log(`[API_Central] PUT alerta ${idWs} (${motivo}) -> HTTP ${resp.status}`);
+    console.log(`[API_Central] POST alerta ${idWs} (${motivo}) -> HTTP ${resp.status}`);
   } catch (err) {
     console.log(`[API_Central] No se pudo enviar alerta ${idWs}: ${err.message}`);
   }
@@ -71,7 +71,7 @@ async function cancelarAlertaCentral(idWs) {
   try {
     const resp = await fetch(`${API_CENTRAL}/api/alertas/${idWs}`, {
       method: 'DELETE',
-      headers: { 'x-api-key': WMW_SECRET }
+      headers: { 'X-API-Key': CLAVE_WM_W }
     });
     console.log(`[API_Central] DELETE alerta ${idWs} -> HTTP ${resp.status}`);
   } catch (err) {
