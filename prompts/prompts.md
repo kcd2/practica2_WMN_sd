@@ -34,4 +34,10 @@ Necesito explicar mi proyecto para documentarlo en una memoria, ayudame a hacer 
 Quiero probar lo que llevo de mi proyecto, ¿Cual es la mejor manera de implementar pruebas con los contenedores que hasta el momento tengo implementados?
 
 
+## Dudas con respecto a Node.js
 
+Necesito que me expliques de manera detallada este tutorial de Node.js para poder implementarlo en la practica. Dame mas ejemplos y orientame de como hacer uso de este en el proyecto.
+
+## Consulta sobre cifrado
+
+Que cifrado seria el mas optimo para poder usar?
