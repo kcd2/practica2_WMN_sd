@@ -17,7 +17,6 @@
 #include <pthread.h>
 #include <librdkafka/rdkafka.h>
 #include <openssl/crypto.h>
-#include <openssl/sha.h>
 #include "../comun/cifrado.h"
 
 int s = -1;      // socket servidor TCP (estaciones)
@@ -119,7 +118,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
         detalle = "";
     }
 
-    // 1) a la tabla, con busy_timeout para que los hijos del fork no se pisen
+    // 1) a la tabla, con busy_timeout para que los hilos no se pisen
     sqlite3 *db = NULL;
     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 3000);
@@ -1751,15 +1750,6 @@ int id_valido(const char *id) {
     return 1;
 }
 
-// compara las claves en tiempo constante (con SHA-256) para que no se adivinen por lo que tarda
-int misma_clave(const char *a, const char *b) {
-    unsigned char resumen_a[SHA256_DIGEST_LENGTH];
-    unsigned char resumen_b[SHA256_DIGEST_LENGTH];
-    SHA256((const unsigned char *)a, strlen(a), resumen_a);
-    SHA256((const unsigned char *)b, strlen(b), resumen_b);
-    return CRYPTO_memcmp(resumen_a, resumen_b, SHA256_DIGEST_LENGTH) == 0;
-}
-
 // ip del navegador para la auditoría; en Railway (TRUST_PROXY) se coge de X-Forwarded-For
 void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *ip, size_t tam) {
     char reenviada[512];
@@ -1792,7 +1782,7 @@ void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, co
     }
     // sin la clave correcta no se acepta nada y queda en la auditoría
     char clave[256];
-    if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || !misma_clave(clave, clave_panel)) {
+    if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || strcmp(clave, clave_panel) != 0) {
         printf("[PANEL WEB] Orden rechazada desde %s: falta la clave o no es válida.\n", ip);
         auditar("DESCONOCIDO", "", ip, "AUTENTICACION_FALLIDA", "PANEL", "ERROR", "POST /api/ordenes sin clave valida");
         responder_json(cli, 401, NULL, "{\"error\":\"Falta la cabecera X-API-Key o la clave no es válida\"}");
@@ -1922,6 +1912,13 @@ void *atender_cliente_http(void *arg) {
                         if (op != NULL) {
                             operario_texto = op;
                         }
+                        // la ubicación viene del alta en el Registry, la escapo para que unas comillas no rompan el json
+                        char e_id[128];
+                        char e_ubicacion[512];
+                        char e_operario[256];
+                        escapar_json(id_texto, e_id, sizeof(e_id));
+                        escapar_json(ubicacion_texto, e_ubicacion, sizeof(e_ubicacion));
+                        escapar_json(operario_texto, e_operario, sizeof(e_operario));
                         // alerta de clima (#34) o null
                         char alerta[640] = "null";
                         const char *motivo = (const char *)sqlite3_column_text(stmt, 6);
@@ -1944,8 +1941,8 @@ void *atender_cliente_http(void *arg) {
                         len += snprintf(json + len, sizeof(json) - len,
                                         "%s{\"id\":\"%s\",\"ubicacion\":\"%s\",\"estado\":\"%s\","
                                         "\"caudal\":%.2f,\"volumen\":%.2f,\"operario\":\"%s\",\"alerta\":%s}",
-                                        separador, id_texto, ubicacion_texto, estado_texto,
-                                        caudal, vol, operario_texto, alerta);
+                                        separador, e_id, e_ubicacion, estado_texto,
+                                        caudal, vol, e_operario, alerta);
                         primero = 0;
                     }
                     sqlite3_finalize(stmt);
@@ -2474,7 +2471,6 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGINT, finalizar);
-    signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN); // si el navegador corta antes, write da error en vez de tumbar Central
 
     sqlite3 *db_init = NULL;

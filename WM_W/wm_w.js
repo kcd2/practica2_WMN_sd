@@ -75,7 +75,7 @@ async function consultarClima(ciudad, key) {
   let url = OPENWEATHER_URL + '?q=' + encodeURIComponent(ciudad) + '&appid=' + key + '&units=metric&lang=es';
   let res;
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal: AbortSignal.timeout(3000) }); // si en 3 s no responde lo doy por caído
   } catch (err) {
     return { error: SIN_OPENWEATHER };
   }
@@ -91,7 +91,7 @@ async function consultarClima(ciudad, key) {
 
 // petición a API_Central con la clave de WM_W (X-API-Key); devuelve el código http
 async function api(metodo, ruta, cuerpo) {
-  let opciones = { method: metodo, headers: { 'X-API-Key': CLAVE_WM_W } };
+  let opciones = { method: metodo, headers: { 'X-API-Key': CLAVE_WM_W }, signal: AbortSignal.timeout(3000) };
   if (cuerpo) {
     opciones.headers['Content-Type'] = 'application/json';
     opciones.body = JSON.stringify(cuerpo);
@@ -151,6 +151,13 @@ async function vuelta() {
         let r = await api('DELETE', '/api/alertas/' + id);
         if (r.status == 200) console.log('[WM_W] Clima favorable en ' + id + ' (' + ciudad + ', ' + clima.temperatura + ' ºC): alerta cancelada.');
       }
+    }
+
+    // si quitan una estación del fichero con la alerta puesta, la cancelo para que no se quede bloqueada
+    for (let id of conAlerta) {
+      if (ciudades[id]) continue;
+      let r = await api('DELETE', '/api/alertas/' + id);
+      if (r.status == 200) console.log('[WM_W] ' + id + ' ya no está en ciudades.txt: alerta cancelada.');
     }
     avisarApi('');
   } catch (err) {

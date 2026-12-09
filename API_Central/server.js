@@ -1,6 +1,5 @@
 const express = require('express');
 const sqlite3 = require('sqlite3');
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -54,7 +53,7 @@ function ejecutar(sql, parametros = []) {
   });
 }
 
-// fecha de ahora en ISO 8601 (UTC), igual que la auditoría de Central
+// fecha de ahora en ISO 8601 (UTC), sin milisegundos como en Central
 function ahoraISO() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
@@ -90,17 +89,10 @@ function auditar(origen, idOrigen, ip, accion, recurso, resultado, detalle) {
   });
 }
 
-// compara las claves en tiempo constante para que no se adivinen por lo que tarda
-function mismaClave(a, b) {
-  const hashA = crypto.createHash('sha256').update(a).digest();
-  const hashB = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
 // autenticación (¿quién eres?) y autorización (¿puedes?) para crear y borrar alertas
 function soloWMW(req, res, next) {
   const clave = req.get('X-API-Key') || '';
-  const cliente = CLIENTES.find((c) => mismaClave(c.clave, clave));
+  const cliente = CLIENTES.find((c) => c.clave === clave);
   const accion = `${req.method} ${req.originalUrl}`;
   if (!cliente) {
     auditar('DESCONOCIDO', '', ipCliente(req), 'AUTENTICACION_FALLIDA', req.params.id, 'ERROR', `${accion} sin clave válida`);
@@ -272,19 +264,14 @@ app.put('/api/clima/:id', soloWMW, async (req, res) => {
   res.json(clima);
 });
 
-// GET /api/auditoria?limite=50&resultado=ERROR -> últimos eventos (el más nuevo primero)
+// GET /api/auditoria?limite=50 -> últimos eventos (el más nuevo primero)
 app.get('/api/auditoria', async (req, res) => {
   const limite = req.query.limite === undefined ? 50 : Number(req.query.limite);
-  const resultado = req.query.resultado;
   if (!Number.isInteger(limite) || limite < 1 || limite > 500) {
     return res.status(400).json({ error: 'limite tiene que ser un número entre 1 y 500' });
   }
-  if (resultado !== undefined && resultado !== 'OK' && resultado !== 'ERROR') {
-    return res.status(400).json({ error: 'resultado tiene que ser OK o ERROR' });
-  }
   const filas = await consultar(`SELECT fecha_hora, origen, id_origen, ip, accion, recurso, resultado, detalle
-    FROM auditoria WHERE (? IS NULL OR resultado = ?) ORDER BY id DESC LIMIT ?`,
-  [resultado ?? null, resultado ?? null, limite]);
+    FROM auditoria ORDER BY id DESC LIMIT ?`, [limite]);
   res.json(filas);
 });
 

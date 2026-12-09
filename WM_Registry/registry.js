@@ -54,17 +54,10 @@ function hashCredencial(credencial) {
   return crypto.createHash('sha256').update(credencial).digest('hex');
 }
 
-// compara en tiempo constante para que no se adivine por lo que tarda
-function mismaClave(a, b) {
-  const hashA = crypto.createHash('sha256').update(a).digest();
-  const hashB = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
 // clave de alta (X-API-Key) que tienen las estaciones y quien administra (Postman...)
 function esAdministrador(req) {
   const clave = process.env.CLAVE_REGISTRY;
-  return Boolean(clave) && mismaClave(req.get('X-API-Key') || '', clave);
+  return Boolean(clave) && req.get('X-API-Key') === clave;
 }
 
 // credencial que manda la estación en Authorization: Bearer <credencial>
@@ -88,7 +81,7 @@ function soloEstacionOAdministrador(req, res, next) {
   const credencial = credencialDe(req);
   db.get('SELECT token_registro FROM credenciales WHERE id_ws = ? AND registrada = 1', [req.params.id], (err, row) => {
     if (err) return next(err);
-    if (!credencial || !row || !mismaClave(hashCredencial(credencial), row.token_registro)) {
+    if (!credencial || !row || hashCredencial(credencial) !== row.token_registro) {
       registrarAuditoria(req.params.id, ipCliente(req), 'AUTENTICACION_FALLIDA', 'ERROR', `${req.method} ${req.originalUrl} sin credencial válida`);
       return res.status(401).json({ error: 'Hace falta la credencial de la estación (Authorization: Bearer) o la clave de alta' });
     }
@@ -97,7 +90,7 @@ function soloEstacionOAdministrador(req, res, next) {
 }
 
 // 1. POST /registry/estaciones/:id -> Alta de estación y generación de credencial (crear = POST)
-app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res) => {
+app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res, next) => {
   const id = req.params.id;
   const ubicacion = req.body && typeof req.body.ubicacion === 'string' ? req.body.ubicacion.trim() : '';
   const ip = ipCliente(req);
@@ -107,7 +100,7 @@ app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res) => {
   }
 
   db.get('SELECT * FROM credenciales WHERE id_ws = ? AND registrada = 1', [id], (err, row) => {
-    if (err) return res.status(500).json({ error: 'Error interno de base de datos' });
+    if (err) return next(err);
     if (row) {
       registrarAuditoria(id, ip, 'ALTA_REGISTRY', 'ERROR', `Intento de alta repetido para ${id}`);
       return res.status(409).json({ error: 'La estación ya está registrada' });
@@ -121,7 +114,7 @@ app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res) => {
        VALUES (?, ?, ?, NULL, 1, ?)`,
       [id, ubicacion, hashCredencial(credencial), ahora], // guardo el hash, la credencial solo la tiene la estación
       (errInsert) => {
-        if (errInsert) return res.status(500).json({ error: 'No se pudo guardar la credencial' });
+        if (errInsert) return next(errInsert);
 
         db.run(
           `INSERT OR IGNORE INTO estaciones (id, ubicacion, estado, caudal, volumen, estado_pre_desconexion, ultimo_latido)
@@ -144,10 +137,10 @@ app.post('/registry/estaciones/:id', soloConClaveAlta, (req, res) => {
 });
 
 // 2. GET /registry/estaciones/:id -> Consultar si está registrada
-app.get('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res) => {
+app.get('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res, next) => {
   const id = req.params.id;
   db.get('SELECT id_ws, ubicacion, registrada FROM credenciales WHERE id_ws = ? AND registrada = 1', [id], (err, row) => {
-    if (err) return res.status(500).json({ error: 'Error interno de base de datos' });
+    if (err) return next(err);
     if (!row) return res.status(404).json({ error: 'Estación no registrada' });
 
     return res.status(200).json({
@@ -159,19 +152,19 @@ app.get('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res) => {
 });
 
 // 3. DELETE /registry/estaciones/:id -> Baja de estación (también borra su clave, así Central ya no la acepta)
-app.delete('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res) => {
+app.delete('/registry/estaciones/:id', soloEstacionOAdministrador, (req, res, next) => {
   const id = req.params.id;
   const ip = ipCliente(req);
 
   db.get('SELECT * FROM credenciales WHERE id_ws = ? AND registrada = 1', [id], (err, row) => {
-    if (err) return res.status(500).json({ error: 'Error interno de base de datos' });
+    if (err) return next(err);
     if (!row) {
       registrarAuditoria(id, ip, 'BAJA_REGISTRY', 'ERROR', `Baja de ${id}, que no estaba registrada`);
       return res.status(404).json({ error: 'Estación no existe o ya estaba dada de baja' });
     }
 
     db.run('DELETE FROM credenciales WHERE id_ws = ?', [id], (errDel) => {
-      if (errDel) return res.status(500).json({ error: 'Error al eliminar credencial' });
+      if (errDel) return next(errDel);
 
       registrarAuditoria(id, ip, 'BAJA_REGISTRY', 'OK', `Estación ${id} dada de baja en WM_Registry`);
       return res.status(200).json({ mensaje: `Baja hecha para ${id}` });
@@ -191,7 +184,7 @@ app.post('/registry/estaciones/:id/token', (req, res, next) => {
       registrarAuditoria(id, ip, 'AUTENTICACION_FALLIDA', 'ERROR', `${id} no está registrada: autenticación denegada`);
       return res.status(403).json({ error: 'Estación no registrada: autenticación denegada' });
     }
-    if (!credencial || !mismaClave(hashCredencial(credencial), row.token_registro)) {
+    if (!credencial || hashCredencial(credencial) !== row.token_registro) {
       registrarAuditoria(id, ip, 'AUTENTICACION_FALLIDA', 'ERROR', `Credencial no válida para ${id}`);
       return res.status(401).json({ error: 'Credencial no válida' });
     }

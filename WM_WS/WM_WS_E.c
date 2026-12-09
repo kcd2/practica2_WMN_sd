@@ -775,13 +775,23 @@ void *hilo_consumidor_kafka(void *arg)
             // las órdenes vienen cifradas: ENC#<id>#<base64>; solo leo las mías
             snprintf(prefijo, sizeof(prefijo), "ENC#%s#", id_estacion);
             if (strncmp(recibido, prefijo, strlen(prefijo)) == 0) {
-                unsigned char clave[CLAVE_BYTES];
-                if (copiar_clave(clave) != 0 ||
-                    descifrar(clave, id_estacion, recibido + strlen(prefijo), payload, sizeof(payload)) < 0) {
+                // al volver a autenticarse la orden puede llegar antes que la clave nueva (me la da el Monitor en cada ping)
+                // así que si no la entiendo espero un poco a que llegue la clave y lo vuelvo a intentar
+                int descifrado = -1;
+                for (int intento = 0; intento < 4 && descifrado < 0; intento++) {
+                    unsigned char clave[CLAVE_BYTES];
+                    if (intento > 0) {
+                        sleep(1);
+                    }
+                    if (copiar_clave(clave) == 0) {
+                        descifrado = descifrar(clave, id_estacion, recibido + strlen(prefijo), payload, sizeof(payload));
+                    }
+                    OPENSSL_cleanse(clave, sizeof(clave));
+                }
+                if (descifrado < 0) {
                     printf("[ENGINE] Mensajes con WM_Central no comprensibles (la clave no coincide): orden descartada.\n");
                     payload[0] = '\0';
                 }
-                OPENSSL_cleanse(clave, sizeof(clave));
             } else if (strncmp(recibido, id_estacion, strlen(id_estacion)) == 0 && recibido[strlen(id_estacion)] == '#') {
                 printf("[ENGINE] Orden sin cifrar descartada (no viene de WM_Central): %s\n", recibido);
             }
