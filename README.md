@@ -2,7 +2,7 @@
 
 Práctica de Sistemas Distribuidos (curso 26/27, Universidad de Alicante) realizada por Keilyn Yuranis Conde Dávila y Dana Nahiara Meza Castañeda.
 
-Sistema distribuido para simular y supervisar una red de estaciones de riego. Está compuesto por una Central, aplicaciones de operario (FO) y dos procesos por estación: Monitor (WS_M) y Engine (WS_E). Central almacena el estado de la red en SQLite; los componentes intercambian peticiones y eventos mediante Apache Kafka y sockets TCP. Todo el código está escrito en C.
+Sistema distribuido para simular y supervisar una red de estaciones de riego. Está compuesto por una Central, aplicaciones de operario (FO) y dos procesos por estación: Monitor (WS_M) y Engine (WS_E). Central almacena el estado de la red en SQLite; los componentes intercambian peticiones y eventos mediante Apache Kafka y sockets TCP. Los módulos de la Release 1 están escritos en C y los nuevos de la Release 2 (WM_Registry, API_Central, WM_W y Front) en Node.js.
 
 ![Arquitectura](arquitectura_release2.png)
 
@@ -42,8 +42,9 @@ Menú de Central:
 1. Iniciar riego manualmente en una estación (pide también cuántos segundos dura).
 2. Bloquear una estación (pasa a `FUERA_SERVICIO` y se detiene el riego en curso).
 3. Activar una estación bloqueada.
+4. Revocar las claves de una estación (queda `FUERA_SERVICIO` hasta que su Monitor se autentique de nuevo).
 
-En las tres opciones se puede indicar el ID de una estación o `TODAS`.
+En todas las opciones se puede indicar el ID de una estación o `TODAS`.
 
 Las mismas órdenes se pueden dar desde el panel web (apartado *Mando de Central*). Es la forma de usarlas cuando Central está en Railway, porque allí el contenedor no tiene teclado y el menú de consola se desactiva.
 
@@ -62,7 +63,7 @@ Al arrancar se registra en Central (reintenta hasta 20 veces, una por segundo, p
 - Abre un puerto local al que se conecta el Engine y le envía una comprobación cada segundo. Si el Engine responde `KO` o se desconecta, avisa a Central de la avería.
 - En cada comprobación le indica al Engine si Central está disponible, para que no acepte riegos nuevos si Central ha caído.
 
-Menú del Monitor: notificar una avería manualmente o notificar que la estación está reparada.
+Menú del Monitor: notificar una avería manualmente o notificar que la estación está reparada. En la Release 2 tiene además alta y baja en WM_Registry, autenticarse en Central y cambiar la clave para probar el error (ver más abajo).
 
 ### WM_WS_E (Engine)
 
@@ -107,7 +108,7 @@ Desde el apartado *Mando de Central* del panel se envían las órdenes con `POST
 { "accion": "INICIAR_RIEGO", "destino": "WS-01", "segundos": 120 }
 ```
 
-`accion` puede ser `INICIAR_RIEGO`, `BLOQUEAR` o `ACTIVAR`, y `destino` es el ID de una estación o `TODAS`. Para iniciar un riego también hay que indicar `segundos` (un entero entre 1 y 86400). Central ejecuta la misma función que el menú de consola (`ejecutar_orden_central`). La petición tiene que llevar en la cabecera `X-API-Key` la clave del panel, que Central compara con su variable de entorno `CLAVE_PANEL`; si la variable no está definida, el panel no acepta órdenes.
+`accion` puede ser `INICIAR_RIEGO`, `BLOQUEAR`, `ACTIVAR` o `REVOCAR`, y `destino` es el ID de una estación o `TODAS`. Para iniciar un riego también hay que indicar `segundos` (un entero entre 1 y 86400). Central ejecuta la misma función que el menú de consola (`ejecutar_orden_central`). La petición tiene que llevar en la cabecera `X-API-Key` la clave del panel, que Central compara con su variable de entorno `CLAVE_PANEL`; si la variable no está definida, el panel no acepta órdenes.
 
 | Código | Cuándo |
 |---|---|

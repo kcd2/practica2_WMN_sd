@@ -4,3 +4,4 @@
 db_data
 .env
 WM_W/openweather_key.txt
+WM_Registry/certs
