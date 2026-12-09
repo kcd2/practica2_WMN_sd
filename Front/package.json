@@ -1,0 +1,10 @@
+{
+  "name": "wm_front",
+  "version": "1.0.0",
+  "description": "Front de WaterManagement: panel web que consulta API_Central (release 2)",
+  "main": "servidor.js",
+  "scripts": {
+    "start": "node servidor.js"
+  },
+  "license": "ISC"
+}

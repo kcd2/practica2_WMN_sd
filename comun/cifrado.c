@@ -2,14 +2,15 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include "cifrado.h"
 
-// Elegimos AES-256-GCM porque es el estándar actual, es rápido y, además de cifrar, la etiqueta
-// asegura que nadie ha modificado el mensaje por el camino (MITM). DES está roto, 3DES es lento
-// y AES sin autenticación (CBC, CTR) no detecta si cambian el mensaje.
+// usamos AES-256-GCM: es el estándar, es rápido y la etiqueta detecta si cambian el mensaje (MITM)
+// DES está roto, 3DES es lento y CBC/CTR no detectan cambios
 
-#define MAX_BYTES 4096 // tamaño máximo de un mensaje en claro (sobra para las tramas de la práctica)
+#define MAX_BYTES 4096 // máximo de un mensaje en claro, sobra para nuestras tramas
 
+// bytes aleatorios seguros para IV y claves
 int generar_aleatorio(unsigned char *buf, int n) {
     if (RAND_bytes(buf, n) != 1) {
         return -1;
@@ -17,6 +18,7 @@ int generar_aleatorio(unsigned char *buf, int n) {
     return 0;
 }
 
+// pasa bytes a base64 para mandarlos como texto
 int base64_codificar(const unsigned char *datos, int n, char *salida, int tam_salida) {
     if (n < 0 || tam_salida < 4 * ((n + 2) / 3) + 1) {
         return -1;
@@ -24,6 +26,7 @@ int base64_codificar(const unsigned char *datos, int n, char *salida, int tam_sa
     return EVP_EncodeBlock((unsigned char *)salida, datos, n); // también pone el '\0' final
 }
 
+// de base64 a bytes, devuelve la longitud o -1
 int base64_decodificar(const char *texto, unsigned char *salida, int tam_salida) {
     int len = (int)strlen(texto);
     if (len == 0 || len % 4 != 0 || tam_salida < len / 4 * 3) {
@@ -33,7 +36,7 @@ int base64_decodificar(const char *texto, unsigned char *salida, int tam_salida)
     if (n < 0) {
         return -1;
     }
-    // EVP_DecodeBlock también cuenta los '=' del relleno, así que los restamos
+    // EVP_DecodeBlock cuenta los '=' del relleno, así que los quito
     if (texto[len - 1] == '=') {
         n--;
     }
@@ -43,6 +46,7 @@ int base64_decodificar(const char *texto, unsigned char *salida, int tam_salida)
     return n;
 }
 
+// cifra con AES-256-GCM, el id_ws va como AAD
 int cifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char *texto,
            char *salida, int tam_salida) {
     unsigned char datos[IV_BYTES + MAX_BYTES + ETIQUETA_BYTES]; // IV | cifrado | etiqueta
@@ -56,7 +60,7 @@ int cifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char
     if (n_texto > MAX_BYTES) {
         return -1;
     }
-    // IV nuevo y aleatorio en cada mensaje: así nunca se repite un IV con la misma clave
+    // IV nuevo y aleatorio en cada mensaje para no repetirlo nunca con la misma clave
     if (generar_aleatorio(iv, IV_BYTES) != 0) {
         return -1;
     }
@@ -80,6 +84,7 @@ int cifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char
     return resultado;
 }
 
+// descifra y comprueba la etiqueta, -1 si algo no cuadra
 int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const char *base64,
               char *salida, int tam_salida) {
     unsigned char datos[IV_BYTES + MAX_BYTES + ETIQUETA_BYTES + 3]; // +3 por el relleno de base64
@@ -93,7 +98,7 @@ int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const c
     }
     int n = base64_decodificar(base64, datos, sizeof(datos));
     if (n < IV_BYTES + ETIQUETA_BYTES) {
-        return -1; // demasiado corto o no es base64: no es un mensaje nuestro
+        return -1; // muy corto o no es base64, no es nuestro
     }
     int n_cifrado = n - IV_BYTES - ETIQUETA_BYTES;
     if (n_cifrado > MAX_BYTES || n_cifrado >= tam_salida) {
@@ -111,7 +116,7 @@ int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const c
         EVP_DecryptUpdate(ctx, NULL, &len, (const unsigned char *)id_ws, (int)strlen(id_ws)) == 1 &&
         EVP_DecryptUpdate(ctx, texto, &len, cifrado, n_cifrado) == 1) {
         total = len;
-        // la etiqueta se comprueba en DecryptFinal: si no cuadra, se descarta el mensaje entero
+        // en DecryptFinal se comprueba la etiqueta, si no cuadra se descarta todo
         if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, ETIQUETA_BYTES, etiqueta) == 1 &&
             EVP_DecryptFinal_ex(ctx, texto + total, &len) == 1) {
             total += len;
@@ -121,10 +126,11 @@ int descifrar(const unsigned char clave[CLAVE_BYTES], const char *id_ws, const c
         }
     }
     EVP_CIPHER_CTX_free(ctx);
-    OPENSSL_cleanse(texto, sizeof(texto)); // no dejamos el texto en claro en memoria
+    OPENSSL_cleanse(texto, sizeof(texto)); // borro el texto en claro de la memoria
     return resultado;
 }
 
-void clave_de_prueba(unsigned char clave[CLAVE_BYTES]) {
-    memcpy(clave, "clave-de-prueba-WaterManagement!", CLAVE_BYTES); // 32 bytes justos
+// saco una clave aes del token con sha-256, así el token nunca viaja por el socket
+void clave_de_token(const char *token, unsigned char clave[CLAVE_BYTES]) {
+    SHA256((const unsigned char *)token, strlen(token), clave); // sha-256 da 32 bytes justos
 }

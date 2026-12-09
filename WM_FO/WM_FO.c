@@ -5,6 +5,9 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <librdkafka/rdkafka.h>
 
 #define TOPIC_PETICIONES "wm_peticiones"
@@ -12,6 +15,32 @@
 
 int linea_checkpoint_actual = -1; //modo manual por defecto
 int error_entrega_fo = 0;
+char ip_fo[64] = "desconocida"; // va en cada petición para la auditoría de Central
+
+// ip de este PC: la de FO_IP o la de la interfaz que sale a la red
+void calcular_ip_fo(void) {
+    if (getenv("FO_IP") != NULL && getenv("FO_IP")[0] != '\0') {
+        snprintf(ip_fo, sizeof(ip_fo), "%s", getenv("FO_IP"));
+        return;
+    }
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in destino;
+    memset(&destino, 0, sizeof(destino));
+    destino.sin_family = AF_INET;
+    destino.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &destino.sin_addr);
+    // con udp el connect no manda nada, solo elige la interfaz de salida
+    if (s >= 0 && connect(s, (struct sockaddr *)&destino, sizeof(destino)) == 0) {
+        struct sockaddr_in local;
+        socklen_t largo = sizeof(local);
+        if (getsockname(s, (struct sockaddr *)&local, &largo) == 0) {
+            inet_ntop(AF_INET, &local.sin_addr, ip_fo, sizeof(ip_fo));
+        }
+    }
+    if (s >= 0) {
+        close(s);
+    }
+}
 
 // guarda el punto de reanudación del operario antes de enviar o esperar una petición
 int guardar_checkpoint(const char *id_estacion, int linea, const char *estado) {
@@ -344,7 +373,7 @@ int esperar_respuesta(rd_kafka_t *rk_consumer, const char *id_operador_actual, c
 void solicitar_estaciones_disponibles(rd_kafka_t *rk_producer, rd_kafka_topic_t *topic_peticiones,
                                       rd_kafka_t *rk_consumer, const char *id_operador) {
     char solicitud[128];
-    snprintf(solicitud, sizeof(solicitud), "%s#LISTAR", id_operador);
+    snprintf(solicitud, sizeof(solicitud), "%s#LISTAR#%s", id_operador, ip_fo);
     if (publicar_mensaje(rk_producer, topic_peticiones, solicitud) != 0) {
         fprintf(stderr, "[FO] No se pudo enviar la solicitud de listado a Kafka.\n");
         return;
@@ -413,7 +442,7 @@ int main(int argc, char *argv[]) {
 
     char *brokers = argv[1];
     char *id_operador = argv[2];
-    // el operario decide cuánto dura cada riego que pide (no está fijo en el código); viaja en cada petición
+    // el operario dice cuánto dura cada riego y va en cada petición
     char *fin_numero = NULL;
     long segundos_leidos = strtol(argv[3], &fin_numero, 10);
     if (fin_numero == argv[3] || *fin_numero != '\0' || segundos_leidos < 1 || segundos_leidos > 86400) {
@@ -427,7 +456,8 @@ int main(int argc, char *argv[]) {
     }
     char errstr[512];
 
-    printf("--- Iniciando Terminal de Operario: %s ---\n", id_operador);
+    calcular_ip_fo();
+    printf("--- Iniciando Terminal de Operario: %s (IP %s) ---\n", id_operador, ip_fo);
     printf("Conectando al Broker Kafka: %s\n", brokers);
     printf("Duracion de cada riego que pida: %d s\n\n", segundos_riego);
 
@@ -508,7 +538,7 @@ int main(int argc, char *argv[]) {
         // READY = me caí antes de enviar la petición, así que la reenvío; WAITING = ya enviada, solo espero respuesta
         if (strcmp(estado_checkpoint, "READY") == 0) {
             char solicitud_pendiente[256];
-            snprintf(solicitud_pendiente, sizeof(solicitud_pendiente), "%s#%s#%d", id_operador, estacion_pendiente, segundos_riego);
+            snprintf(solicitud_pendiente, sizeof(solicitud_pendiente), "%s#%s#%d#%s", id_operador, estacion_pendiente, segundos_riego, ip_fo);
             if (publicar_mensaje(rk_producer, topic_peticiones, solicitud_pendiente) != 0 ||
                 guardar_checkpoint(estacion_pendiente, linea_pendiente, "WAITING") != 0) {
                 fprintf(stderr, "[RECUPERACION] No se pudo reenviar la petición pendiente.\n");
@@ -577,7 +607,7 @@ int main(int argc, char *argv[]) {
             }
 
             char payload[256];
-            snprintf(payload, sizeof(payload), "%s#%s#%d", id_operador, id_estacion, segundos_riego);
+            snprintf(payload, sizeof(payload), "%s#%s#%d#%s", id_operador, id_estacion, segundos_riego, ip_fo);
 
             printf(">> Solicitando riego de %d s para: %s...\n", segundos_riego, id_estacion);
 
@@ -631,7 +661,7 @@ int main(int argc, char *argv[]) {
             }
 
             char payload[256];
-            snprintf(payload, sizeof(payload), "%s#%s#%d", id_operador, entrada, segundos_riego);
+            snprintf(payload, sizeof(payload), "%s#%s#%d#%s", id_operador, entrada, segundos_riego, ip_fo);
 
             linea_checkpoint_actual = -1;
             if (guardar_checkpoint(entrada, -1, "READY") != 0) {

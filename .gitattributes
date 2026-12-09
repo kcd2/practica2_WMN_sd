@@ -1,0 +1,2 @@
+# los scripts de shell siempre con saltos de línea de Linux, si no fallan dentro de Docker
+*.sh text eol=lf

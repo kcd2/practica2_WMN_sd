@@ -1,11 +1,12 @@
-// Prueba de las funciones de cifrado (#25)
-// Compilar desde la raíz: gcc -Wall -o prueba_cifrado comun/prueba_cifrado.c comun/cifrado.c -lcrypto
+// prueba de las funciones de cifrado (#25)
+// se compila desde la raíz: gcc -Wall -o prueba_cifrado comun/prueba_cifrado.c comun/cifrado.c -lcrypto
 #include <stdio.h>
 #include <string.h>
 #include "cifrado.h"
 
 int fallos = 0;
 
+// enseña si la prueba sale bien o mal y cuenta los fallos
 void comprobar(const char *prueba, int ok) {
     if (ok) {
         printf("[ OK  ] %s\n", prueba);
@@ -15,6 +16,7 @@ void comprobar(const char *prueba, int ok) {
     }
 }
 
+// lanza todas las pruebas del cifrado
 int main(void) {
     unsigned char clave[CLAVE_BYTES];
     unsigned char otra_clave[CLAVE_BYTES];
@@ -62,6 +64,12 @@ int main(void) {
     comprobar("una clave pasada a base64 y de vuelta es la misma",
               base64_decodificar(clave_b64, clave_vuelta, sizeof(clave_vuelta)) == CLAVE_BYTES &&
               memcmp(clave, clave_vuelta, CLAVE_BYTES) == 0);
+
+    unsigned char clave_t1[CLAVE_BYTES];
+    unsigned char clave_t2[CLAVE_BYTES];
+    clave_de_token("token-a", clave_t1);
+    clave_de_token("token-b", clave_t2);
+    comprobar("dos tokens distintos dan claves distintas", memcmp(clave_t1, clave_t2, CLAVE_BYTES) != 0);
 
     if (fallos == 0) {
         printf("\nTodas las pruebas OK\n");

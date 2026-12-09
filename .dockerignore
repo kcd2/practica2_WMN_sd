@@ -1,0 +1,7 @@
+**/node_modules
+.git
+# datos locales y claves: no van dentro de la imagen
+db_data
+.env
+WM_W/openweather_key.txt
+WM_Registry/certs

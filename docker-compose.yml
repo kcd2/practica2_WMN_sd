@@ -1,5 +1,6 @@
 version: '3.8'
 
+
 services:
   broker:
     image: apache/kafka:latest
@@ -24,78 +25,39 @@ services:
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
       CLUSTER_ID: "gTBb85_WRXu6oQgq-brTQw"
 
-  # Central
+# Central
   central:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    command: ["./central_app", "8080", "broker:29092"]
-    environment:
-      CLAVE_PANEL: ${CLAVE_PANEL:-}
-    ports:
-      - "8080:8080"
-      - "8081:8081"
-    volumes:
-      - ./db_data:/app/db_data
-    stdin_open: true
-    tty: true
-    depends_on:
-      - broker
+      build:
+        context: .
+        dockerfile: Dockerfile
+      # en el mismo contenedor arrancan también API_Central (3000) y WM_Registry (8443, https)
+      command: ["8080", "broker:29092"]
+      environment:
+        CLAVE_PANEL: ${CLAVE_PANEL:-}
+        CLAVE_WM_W: ${CLAVE_WM_W:-}
+        CLAVE_FRONT: ${CLAVE_FRONT:-}
+        CLAVE_REGISTRY: ${CLAVE_REGISTRY:-}
+      ports:
+        - "8080:8080"
+        - "8081:8081"
+        - "3000:3000"
+        - "8443:8443"
+      volumes:
+        # la BD en un volumen de Docker: en una carpeta de Windows SQLite va tan lento que Central tarda en contestar los latidos
+        - db_central:/app/db_data
+        - ./WM_Registry/certs:/app/WM_Registry/certs
+      stdin_open: true
+      tty: true
+      depends_on:
+        - broker
 
-  # API Central (Release 2 - puerto 3000)
-  api_central:
-    image: node:18-alpine
-    working_dir: /app
-    command: ["node", "API_Central/server.js"]
-    environment:
-      PORT: "3000"
-      DB_PATH: "/app/db_data/water_management.db"
-      CLAVE_WM_W: ${CLAVE_WM_W:-clave_wmw_123}
-      CLAVE_PANEL: ${CLAVE_PANEL:-}
-    ports:
-      - "3000:3000"
-    volumes:
-      - .:/app
-      - ./db_data:/app/db_data
-    depends_on:
-      - central
-
-  # WM_Registry (Release 2 - HTTPS puerto 8443)
-  wm_registry:
-    image: node:18-alpine
-    working_dir: /app/WM_Registry
-    command: ["node", "registry.js"]
-    environment:
-      PORT: "8443"
-      API_CENTRAL_URL: "http://api_central:3000"
-    ports:
-      - "8443:8443"
-    volumes:
-      - .:/app
-    stdin_open: true
-    tty: true
-    depends_on:
-      - api_central
-
-  # WM_W - Weather Control Office (Release 2)
-  wm_w:
-    image: node:18-alpine
-    working_dir: /app/WM_W
-    command: ["node", "weather.js", "http://api_central:3000", "${OPENWEATHER_KEY:-c9815fcfca3fed0c7d87694e85ef5fda}", "${CLAVE_WM_W:-clave_wmw_123}"]
-    volumes:
-      - .:/app
-    stdin_open: true
-    tty: true
-    depends_on:
-      - api_central
-
-  # FO
+# FO
   fo:
     build:
       context: .
       dockerfile: Dockerfile.FO
     command: ["./fo_app", "broker:29092", "OP-01", "300", "rutinas.txt"]
-    stdin_open: true
+    stdin_open: true 
     tty: true
     volumes:
       - fo_op01_data:/app/fo_data
@@ -116,24 +78,33 @@ services:
       - broker
       - central
 
-  # Monitor
+# Monitor
   ws_m:
     build:
       context: .
       dockerfile: Dockerfile.WS_M
-    command: ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"]
-    stdin_open: true
+  
+    command: ["./WM_WS_M", "central", "8080", "5000", "WS-01", "Parque Principal"] 
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws01_credencial:/app/ws_data
+    stdin_open: true 
     tty: true
     depends_on:
       - central
 
-  # Engine
+# Engine
   ws_e:
     build:
       context: .
       dockerfile: Dockerfile.WS_E
-    command: ["./WM_WS_E", "broker:29092", "ws_m", "5000", "WS-01"]
-    stdin_open: true
+
+    command: ["./WM_WS_E", "broker:29092", "ws_m", "5000", "WS-01"] 
+    stdin_open: true 
     tty: true
     volumes:
       - engine_ws01_data:/app/engine_data
@@ -146,6 +117,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5001", "WS-02", "Jardin Norte"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws02_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -169,6 +147,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5002", "WS-03", "Parque Sur"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws03_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -192,6 +177,13 @@ services:
       context: .
       dockerfile: Dockerfile.WS_M
     command: ["./WM_WS_M", "central", "8080", "5008", "WS-08", "Jardin Este"]
+    environment:
+      REGISTRY_URL: https://central:8443
+      REGISTRY_CA: /app/WM_Registry/certs/cert.pem
+      REGISTRY_CLAVE: ${CLAVE_REGISTRY:-}
+    volumes:
+      - ./WM_Registry/certs:/app/WM_Registry/certs
+      - ws08_credencial:/app/ws_data
     stdin_open: true
     tty: true
     depends_on:
@@ -210,7 +202,37 @@ services:
       - broker
       - ws_m_08
 
+# WM_W (clima) y Front (panel que lee API_Central)
+  wm_w:
+    build:
+      context: .
+      dockerfile: Dockerfile.WM_W
+    environment:
+      API_CENTRAL_URL: http://central:3000
+      CLAVE_WM_W: ${CLAVE_WM_W:-}
+      OPENWEATHER_KEY: ${OPENWEATHER_KEY:-}
+    stdin_open: true
+    tty: true
+    depends_on:
+      - central
+
+  front:
+    build:
+      context: .
+      dockerfile: Dockerfile.Front
+    environment:
+      API_CENTRAL_URL: http://localhost:3000
+    ports:
+      - "8082:8082"
+    depends_on:
+      - central
+
 volumes:
+  db_central:
+  ws01_credencial:
+  ws02_credencial:
+  ws03_credencial:
+  ws08_credencial:
   fo_op01_data:
   fo_op02_data:
   engine_ws01_data:

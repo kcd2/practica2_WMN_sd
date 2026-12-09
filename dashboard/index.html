@@ -295,6 +295,7 @@
               <option value="INICIAR_RIEGO">Iniciar riego</option>
               <option value="BLOQUEAR">Bloquear (fuera de servicio)</option>
               <option value="ACTIVAR">Activar</option>
+              <option value="REVOCAR">Revocar claves (fuera de servicio)</option>
             </select>
           </label>
           <label class="field">
@@ -330,66 +331,6 @@
       </div>
       <p class="footnote">Caudal en litros por minuto y volumen en litros. El panel consulta a Central cada segundo.</p>
     </section>
-    <section class="card panel" aria-labelledby="weatherAlertsTitle">
-      <div class="panel-head">
-        <div>
-          <h2 id="weatherAlertsTitle">Alertas meteorológicas y operarios</h2>
-          <p class="panel-sub">Datos en tiempo real desde API_Central (puerto 3000)</p>
-        </div>
-        <span class="pill" id="apiCentralBadge">API_Central: comprobando…</span>
-      </div>
-      <div id="weatherAlertsGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:16px;"></div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Operario</th>
-              <th>Nombre</th>
-              <th>Regando en</th>
-              <th>Última estación</th>
-              <th>Último resultado</th>
-            </tr>
-          </thead>
-          <tbody id="operatorsBody">
-            <tr><td class="table-message" colspan="5">Cargando operarios desde API_Central…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card panel" aria-labelledby="auditTitle">
-      <div class="panel-head" style="display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;">
-        <div>
-          <h2 id="auditTitle">Auditoría del sistema</h2>
-          <p class="panel-sub">Registro unificado de eventos de Central, Registry, API y Weather</p>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <input id="auditSearch" type="search" placeholder="Filtrar estación, origen o acción…" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.2);color:inherit;">
-          <select id="auditResultFilter" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.2);color:inherit;">
-            <option value="">Todos los resultados</option>
-            <option value="OK">Solo OK</option>
-            <option value="ERROR">Solo ERROR</option>
-          </select>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Hora (UTC)</th>
-              <th>Origen</th>
-              <th>Recurso</th>
-              <th>Acción</th>
-              <th>Resultado</th>
-              <th>Detalle</th>
-            </tr>
-          </thead>
-          <tbody id="auditBody">
-            <tr><td class="table-message" colspan="6">Cargando eventos de auditoría…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
   </main>
 
   <script>
@@ -404,7 +345,7 @@
     const previousStatus = new Map(); // último estado conocido de cada estación
     const changedAt = new Map(); // momento en el que cambió de estado cada estación
     let lastUpdate = 0; // momento de la última respuesta correcta de Central
-    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar' };
+    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar', REVOCAR: 'Revocar claves' };
     let stationOptionsKey = ''; // estaciones que hay ahora en el desplegable del mando
 
     // escapa caracteres especiales antes de mostrarlos como texto.
@@ -511,7 +452,7 @@
       setText(document.getElementById('stationCount'), total);
     }
 
-    // texto de la alerta de clima de una estación, o '' si no tiene.
+    // texto de la alerta de clima de la estación, '' si no tiene
     function weatherText(station, status) {
       const alert = station.alerta;
       if (!alert || typeof alert !== 'object') {
@@ -596,7 +537,7 @@
       }).join('');
     }
 
-    // rellena el desplegable de estaciones del mando sin perder la que estaba elegida.
+    // rellena el desplegable del mando sin perder la estación elegida
     function renderStationOptions(stations) {
       const options = stations.map(station => ({
         id: String(station.id ?? station.id_estacion ?? ''),
@@ -604,13 +545,13 @@
       })).filter(option => option.id);
       const key = options.map(option => `${option.id}|${option.location}`).join(';');
       if (key === stationOptionsKey) {
-        return; // si no ha cambiado no se repinta, así no se cierra el desplegable si está abierto
+        return; // si no cambió no lo repinto, así no se cierra el desplegable
       }
       stationOptionsKey = key;
       const select = document.getElementById('commandTarget');
       const selected = select.value;
       select.innerHTML = '<option value="TODAS">Todas las estaciones</option>' + options.map(option => {
-        // una opción por estación, con su ubicación para reconocerla.
+        // una opción por estación con su ubicación
         let label = option.id;
         if (option.location) {
           label = `${option.id} · ${option.location}`;
@@ -622,14 +563,14 @@
       }
     }
 
-    // muestra debajo del formulario cómo ha ido la última orden.
+    // enseña debajo del formulario cómo fue la última orden
     function showCommandResult(text, kind) {
       const result = document.getElementById('commandResult');
       result.textContent = text;
       result.className = `command-result ${kind}`;
     }
 
-    // texto cuando Central ha aplicado la orden.
+    // texto cuando Central aplicó la orden
     function commandSuccessText(action, target, data) {
       if (target === 'TODAS' && action === 'INICIAR_RIEGO') {
         return `Iniciar riego de ${data.segundos} s: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
@@ -643,10 +584,13 @@
       if (action === 'BLOQUEAR') {
         return `${target} bloqueada: queda fuera de servicio.`;
       }
+      if (action === 'REVOCAR') {
+        return `Claves de ${target} revocadas: queda fuera de servicio hasta que su Monitor se autentique.`;
+      }
       return `${target} activada.`;
     }
 
-    // texto cuando la estación existe pero su estado no permite la orden (409).
+    // texto cuando la estación existe pero su estado no deja hacer la orden (409)
     function commandConflictText(action, target) {
       if (target === 'TODAS') {
         return 'Ninguna estación estaba en un estado que permita esa orden.';
@@ -655,12 +599,15 @@
         return `${target} no puede regar ahora: tiene que estar disponible y sin alerta de clima.`;
       }
       if (action === 'ACTIVAR') {
-        return `${target} no se puede activar: no está fuera de servicio o tiene una alerta de clima.`;
+        return `${target} no se puede activar: no está fuera de servicio, tiene una alerta de clima o las claves revocadas.`;
+      }
+      if (action === 'REVOCAR') {
+        return `${target} no tiene claves que revocar (no está autenticada).`;
       }
       return `Central no ha podido aplicar la orden en ${target}.`;
     }
 
-    // envía a Central la orden elegida (POST /api/ordenes) con la clave en la cabecera X-API-Key.
+    // manda la orden a Central (POST /api/ordenes) con la clave en X-API-Key
     async function sendCommand(event) {
       event.preventDefault();
       const action = document.getElementById('commandAction').value;
@@ -763,117 +710,16 @@
       }
     }
 
-    // los segundos solo hacen falta para iniciar un riego.
+    // los segundos solo hacen falta para iniciar riego
     function updateSecondsField() {
       document.getElementById('commandSeconds').disabled = document.getElementById('commandAction').value !== 'INICIAR_RIEGO';
     }
 
-   // --- Integración Release 2 con API_Central (alertas, operarios y auditoría) ---
-    const API_CENTRAL_URL = `${window.location.protocol}//${window.location.hostname || 'localhost'}:3000`;
-    let ultimosEventosAuditoria = [];
-
-    function renderAlertasClima(alertas) {
-      const grid = document.getElementById('weatherAlertsGrid');
-      if (!Array.isArray(alertas) || alertas.length === 0) {
-        grid.innerHTML = '<div style="padding:12px;border-radius:10px;background:rgba(255,255,255,.04);opacity:.85;">Sin alertas meteorológicas activas en este momento.</div>';
-        return;
-      }
-      grid.innerHTML = alertas.map(a => `
-        <div style="padding:12px 14px;border-radius:10px;border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.1);">
-          <strong>${escapeHtml(a.id_ws)} · ${escapeHtml(a.ciudad)}</strong>
-          <div style="margin-top:4px;">${escapeHtml(a.motivo)} (${formatNumber(a.temperatura)} ºC)</div>
-          <small style="opacity:.75;">Desde ${escapeHtml(a.fecha_hora)}</small>
-        </div>
-      `).join('');
-    }
-
-    function renderOperarios(operarios) {
-      const body = document.getElementById('operatorsBody');
-      if (!Array.isArray(operarios) || operarios.length === 0) {
-        body.innerHTML = '<tr><td class="table-message" colspan="5">No hay operarios dados de alta.</td></tr>';
-        return;
-      }
-      body.innerHTML = operarios.map(op => `
-        <tr>
-          <td><span class="station-id">${escapeHtml(op.id)}</span></td>
-          <td>${escapeHtml(op.nombre || '—')}</td>
-          <td>${op.regando_en ? `<span class="badge REGANDO">${escapeHtml(op.regando_en)}</span>` : '<span class="muted-value">En reposo</span>'}</td>
-          <td>${escapeHtml(op.ultima_estacion || '—')}</td>
-          <td>${escapeHtml(op.ultimo_resultado || '—')}</td>
-        </tr>
-      `).join('');
-    }
-
-    function renderAuditoria() {
-      const body = document.getElementById('auditBody');
-      const filtroTexto = document.getElementById('auditSearch').value.trim().toLowerCase();
-      const filtroResultado = document.getElementById('auditResultFilter').value;
-
-      const filtrados = ultimosEventosAuditoria.filter(ev => {
-        if (filtroResultado && ev.resultado !== filtroResultado) return false;
-        if (!filtroTexto) return true;
-        const texto = `${ev.origen} ${ev.id_origen} ${ev.recurso} ${ev.accion} ${ev.detalle} ${ev.ip}`.toLowerCase();
-        return texto.includes(filtroTexto);
-      });
-
-      if (filtrados.length === 0) {
-        body.innerHTML = '<tr><td class="table-message" colspan="6">No hay eventos que coincidan con el filtro actual.</td></tr>';
-        return;
-      }
-
-      body.innerHTML = filtrados.map(ev => {
-        const esOk = ev.resultado === 'OK';
-        const claseBadge = esOk ? 'DISPONIBLE' : 'FUGA';
-        return `
-          <tr>
-            <td><small>${escapeHtml(ev.fecha_hora)}</small></td>
-            <td><strong>${escapeHtml(ev.origen)}</strong>${ev.id_origen && ev.id_origen !== ev.origen ? ` <small>(${escapeHtml(ev.id_origen)})</small>` : ''}</td>
-            <td>${escapeHtml(ev.recurso || '—')}</td>
-            <td><code>${escapeHtml(ev.accion)}</code></td>
-            <td><span class="badge ${claseBadge}">${escapeHtml(ev.resultado)}</span></td>
-            <td>${escapeHtml(ev.detalle || '—')}</td>
-          </tr>
-        `;
-      }).join('');
-    }
-
-    async function actualizarApiCentral() {
-      const badge = document.getElementById('apiCentralBadge');
-      try {
-        const opts = { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout?.(2500) };
-        const [rAlertas, rOperarios, rAuditoria] = await Promise.all([
-          fetch(`${API_CENTRAL_URL}/api/alertas`, opts),
-          fetch(`${API_CENTRAL_URL}/api/operarios`, opts),
-          fetch(`${API_CENTRAL_URL}/api/auditoria?limite=60`, opts)
-        ]);
-        if (!rAlertas.ok || !rOperarios.ok || !rAuditoria.ok) throw new Error('HTTP error');
-
-        const [alertas, operarios, auditoria] = await Promise.all([
-          rAlertas.json(),
-          rOperarios.json(),
-          rAuditoria.json()
-        ]);
-
-        setText(badge, 'API_Central: conectada');
-        renderAlertasClima(alertas);
-        renderOperarios(operarios);
-        ultimosEventosAuditoria = auditoria;
-        renderAuditoria();
-      } catch (_) {
-        setText(badge, 'API_Central: sin conexión (puerto 3000)');
-      } finally {
-        window.setTimeout(actualizarApiCentral, 2000);
-      }
-    }
-
-    document.getElementById('auditSearch').addEventListener('input', renderAuditoria);
-    document.getElementById('auditResultFilter').addEventListener('change', renderAuditoria);
     document.getElementById('commandForm').addEventListener('submit', sendCommand);
     document.getElementById('commandAction').addEventListener('change', updateSecondsField);
     updateSecondsField();
     window.setInterval(updateFreshness, 1000);
     actualizarPanel();
-    actualizarApiCentral();
   </script>
 </body>
 </html>

@@ -1,15 +1,16 @@
 {
   "name": "wm_registry",
   "version": "1.0.0",
-  "description": "",
-  "main": "db.js",
+  "description": "WM_Registry: alta y baja de estaciones por HTTPS (WaterManagement, release 2)",
+  "main": "registry.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node registry.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "sqlite3": "^6.0.1"
   }
 }

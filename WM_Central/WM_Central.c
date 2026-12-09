@@ -17,12 +17,13 @@
 #include <pthread.h>
 #include <librdkafka/rdkafka.h>
 #include <openssl/crypto.h>
-#include <openssl/sha.h>
 #include "../comun/cifrado.h"
 
 int s = -1;      // socket servidor TCP (estaciones)
 int s_http = -1; // socket servidor HTTP (panel web)
 int error_entrega_kafka = 0; // el callback lo pone a 1 si Kafka no confirma la entrega
+
+int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_id, const char *ip); // está más abajo
 
 // cierra los sockets abiertos cuando termina Central
 void finalizar(int senyal) {
@@ -59,7 +60,7 @@ void leer_ultima_peticion(char *buffer, size_t tam) {
     snprintf(buffer, tam, "Ninguna petición registrada todavía");
 }
 
-// copia el texto escapando lo que rompería el JSON (comillas, barras y caracteres de control)
+// copia el texto escapando lo que rompe el json (comillas, barras...)
 void escapar_json(const char *texto, char *destino, size_t tam) {
     size_t j = 0;
     for (size_t i = 0; texto[i] != '\0' && j + 7 < tam; i++) {
@@ -76,8 +77,7 @@ void escapar_json(const char *texto, char *destino, size_t tam) {
     destino[j] = '\0';
 }
 
-// segundos de un riego que llegan de fuera (FO, menú o panel): un entero entre 1 y 86400 (un día).
-// Devuelve 0 si no es válido. La duración la fija quien pide el riego, no está fija en el código
+// lee los segundos del riego (entre 1 y 86400), devuelve 0 si no valen
 int leer_segundos_riego(const char *texto) {
     char *fin = NULL;
     if (texto == NULL) {
@@ -96,21 +96,15 @@ int leer_segundos_riego(const char *texto) {
     return (int)valor;
 }
 
-// registro de auditoría (#30). Cada evento responde a: cuándo (fecha_hora), quién (origen + id_origen),
-// desde dónde (ip), qué (accion), a qué (recurso), resultado (OK o ERROR) y detalle.
-// Se guarda en la tabla auditoria (la enseña API_Central) y en db_data/auditoria.log (un JSON por línea).
-// origen: WS, FO, CENTRAL, WM_W o REGISTRY
-// accion: AUTENTICACION_OK, AUTENTICACION_FALLIDA, AUTORIZACION_DENEGADA, MENSAJE_RECHAZADO, CLAVE_REVOCADA,
-//         FUGA, REPARADO, CAMBIO_ESTADO, BLOQUEO, ACTIVACION, PETICION_FO, INICIO_RIEGO, FIN_RIEGO,
-//         ALERTA_CLIMA, ALERTA_CANCELADA, ERROR
-// Nunca se pasan claves ni credenciales en el detalle.
+// guarda un evento en la tabla auditoria y en db_data/auditoria.log (#30)
+// cuándo, quién, desde dónde, qué, a qué recurso, resultado y detalle (nunca claves)
 void auditar(const char *origen, const char *id_origen, const char *ip, const char *accion,
              const char *recurso, const char *resultado, const char *detalle) {
     char fecha_hora[32];
     time_t ahora = time(NULL);
     struct tm tm_utc;
     gmtime_r(&ahora, &tm_utc);
-    strftime(fecha_hora, sizeof(fecha_hora), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); // ISO 8601 en UTC
+    strftime(fecha_hora, sizeof(fecha_hora), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); // fecha en UTC (ISO 8601)
     if (id_origen == NULL) {
         id_origen = "";
     }
@@ -124,7 +118,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
         detalle = "";
     }
 
-    // 1) tabla auditoria: cada proceso hijo abre su propia conexión y busy_timeout evita que se pisen
+    // 1) a la tabla, con busy_timeout para que los hilos no se pisen
     sqlite3 *db = NULL;
     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 3000);
@@ -147,7 +141,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
     }
     sqlite3_close(db);
 
-    // 2) copia en fichero: O_APPEND hace que cada línea se añada al final aunque escriban varios procesos
+    // 2) al fichero, con O_APPEND para que no se mezclen las líneas
     char e_origen[64], e_id[128], e_ip[64], e_accion[64], e_recurso[128], e_resultado[16], e_detalle[1024];
     escapar_json(origen, e_origen, sizeof(e_origen));
     escapar_json(id_origen, e_id, sizeof(e_id));
@@ -170,7 +164,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
     }
 }
 
-// guarda la última petición de un operario para que API_Central enseñe su actividad (#18)
+// guarda la última petición del operario para la API (#18)
 void anotar_peticion_operario(sqlite3 *db, const char *id_operario, const char *id_estacion, const char *resultado) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = "UPDATE operarios SET ultima_peticion = CAST(strftime('%s','now') AS INTEGER), ultima_estacion = ?, ultimo_resultado = ? WHERE id = ?;";
@@ -299,8 +293,91 @@ int cargar_operarios_config(sqlite3 *db) {
     return 0;
 }
 
+// lee de la BD la clave aes de una estación: 0 si la tiene, -1 si no (sin autenticar o revocada)
+// las claves están en la tabla credenciales, nunca en el código
+int leer_clave_bd(sqlite3 *db, const char *id_ws, unsigned char clave[CLAVE_BYTES]) {
+    sqlite3_stmt *stmt = NULL;
+    int resultado = -1;
+    const char *sql = "SELECT clave_aes FROM credenciales WHERE id_ws = ? AND registrada = 1 AND clave_aes IS NOT NULL;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id_ws, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *b64 = sqlite3_column_text(stmt, 0);
+            unsigned char bytes[64];
+            if (b64 != NULL && base64_decodificar((const char *)b64, bytes, sizeof(bytes)) == CLAVE_BYTES) {
+                memcpy(clave, bytes, CLAVE_BYTES);
+                resultado = 0;
+            }
+            OPENSSL_cleanse(bytes, sizeof(bytes));
+        }
+    }
+    sqlite3_finalize(stmt);
+    return resultado;
+}
+
+// ejecuta un UPDATE que solo necesita el id de la estación, 0 si va bien
+int ejecutar_con_id(sqlite3 *db, const char *sql, const char *id) {
+    sqlite3_stmt *stmt = NULL;
+    int resultado = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+            resultado = 0;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return resultado;
+}
+
+// apunta el error de comunicación de una estación (o lo borra con NULL) para la API y el Front
+// devuelve 1 si ha cambiado, así solo aviso una vez y no en cada mensaje
+int marcar_incidencia(const char *id_ws, const char *texto) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int cambiado = 0;
+    if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 2000);
+        const char *sql = "UPDATE estaciones SET incidencia = NULL WHERE id = ? AND incidencia IS NOT NULL;";
+        if (texto != NULL) {
+            sql = "UPDATE estaciones SET incidencia = ? WHERE id = ? AND incidencia IS NULL;";
+        }
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            if (texto != NULL) {
+                sqlite3_bind_text(stmt, 1, texto, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, id_ws, -1, SQLITE_TRANSIENT);
+            } else {
+                sqlite3_bind_text(stmt, 1, id_ws, -1, SQLITE_TRANSIENT);
+            }
+            cambiado = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0;
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return cambiado;
+}
+
 // guarda en SQLite un mensaje que aún debe enviarse a Kafka
+// las órdenes a las estaciones (wm_ordenes_ws) se guardan ya cifradas con la clave de cada una
 int guardar_mensaje_pendiente(sqlite3 *db, const char *topic, const char *payload) { // outbox: no publico directo en Kafka, lo guardo en SQLite y otro hilo lo envía; así no se pierde nada si Kafka cae
+    char cifrado[1600];
+    if (strcmp(topic, "wm_ordenes_ws") == 0) {
+        unsigned char clave[CLAVE_BYTES];
+        char id_ws[128];
+        char datos[1400];
+        snprintf(id_ws, sizeof(id_ws), "%s", payload);
+        id_ws[strcspn(id_ws, "#")] = '\0'; // las órdenes empiezan por el id de la estación
+        if (leer_clave_bd(db, id_ws, clave) != 0) {
+            printf("[CENTRAL] %s no tiene clave (sin autenticar o revocada): no se le envia la orden %s\n", id_ws, payload);
+            return 0;
+        }
+        int n = cifrar(clave, id_ws, payload, datos, sizeof(datos));
+        OPENSSL_cleanse(clave, sizeof(clave));
+        if (n < 0) {
+            return -1;
+        }
+        snprintf(cifrado, sizeof(cifrado), "ENC#%s#%s", id_ws, datos);
+        payload = cifrado;
+    }
     sqlite3_stmt *stmt = NULL;
     const char *sql = "INSERT INTO kafka_outbox (topic, payload, creado) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER));";
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -479,6 +556,9 @@ int registrar_averia_central(sqlite3 *db, const char *id_estacion, const char *c
         goto error_averia;
     }
     resultado = 0;
+    if (strcmp(estado_actual, "FUGA") != 0) {
+        resultado = 1; // 1 = acaba de pasar a FUGA (para auditarlo solo una vez)
+    }
     return resultado;
 
 error_averia:
@@ -654,18 +734,36 @@ void *hilo_vigilancia_monitores(void *arg) {
         sqlite3 *db = NULL;
         if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
             sqlite3_busy_timeout(db, 2000);
-            const char *sql = "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN estado_pre_desconexion ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0 WHERE estado != 'DESCONECTADA' AND (ultimo_latido IS NULL OR CAST(strftime('%s','now') AS INTEGER) - ultimo_latido >= 15);"; // 15 s sin latido del Monitor => DESCONECTADA (guardo el estado anterior para restaurarlo)
+            // las que tienen las claves revocadas no cuentan: siguen fuera de servicio
+            const char *condicion = "estado != 'DESCONECTADA' AND bloqueo_clave = 0 AND (ultimo_latido IS NULL OR CAST(strftime('%s','now') AS INTEGER) - ultimo_latido >= 15)";
+            char sql[768];
+            char ids[64][128];
+            int cantidad = 0;
+            sqlite3_stmt *stmt = NULL;
+            // primero miro cuáles se van a desconectar para avisar y auditarlo
+            snprintf(sql, sizeof(sql), "SELECT id FROM estaciones WHERE %s;", condicion);
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+                while (cantidad < 64 && sqlite3_step(stmt) == SQLITE_ROW) {
+                    snprintf(ids[cantidad++], sizeof(ids[0]), "%s", (const char *)sqlite3_column_text(stmt, 0));
+                }
+            }
+            sqlite3_finalize(stmt);
+            snprintf(sql, sizeof(sql), "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN estado_pre_desconexion ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0 WHERE %s;", condicion); // 15 s sin latido del Monitor => DESCONECTADA (guardo el estado anterior para restaurarlo)
             if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) {
                 fprintf(stderr, "[CENTRAL] No se pudieron actualizar los estados por vencimiento de latido.\n");
+                cantidad = 0;
             }
             sqlite3_close(db);
+            for (int i = 0; i < cantidad; i++) {
+                printf(">>> WS %s no disponible (15 s sin latidos). Estacion DESCONECTADA <<<\n", ids[i]);
+                auditar("CENTRAL", "VIGILANCIA", NULL, "CAMBIO_ESTADO", ids[i], "ERROR", "WS no disponible: 15 s sin latidos del Monitor, pasa a DESCONECTADA");
+            }
         }
     }
     return NULL;
 }
 
-// copia un texto que viene de fuera (motivo y ciudad de WM_W) quitando comillas, barras y caracteres de
-// control, para que no rompa la línea del panel ni el JSON
+// limpia el texto que manda WM_W para que no rompa el json ni el panel
 void limpiar_texto(const char *texto, char *destino, size_t tam) {
     size_t j = 0;
     for (size_t i = 0; texto != NULL && texto[i] != '\0' && j + 1 < tam; i++) {
@@ -678,14 +776,11 @@ void limpiar_texto(const char *texto, char *destino, size_t tam) {
     destino[j] = '\0';
 }
 
-// alertas de clima (#34): WM_W las crea y las borra con API_Central en la tabla alertas y aquí se aplican.
-// - Estación DISPONIBLE con alerta: pasa a FUERA_SERVICIO.
-// - Regando, con fuga o desconectada: se marca (bloqueo_clima = 1); el riego en curso termina con normalidad
-//   y después queda fuera de servicio (lo hace finalizar_riego_central).
-// - Alerta cancelada: solo vuelven a DISPONIBLE las que paró el clima; una fuga o un bloqueo a mano se respetan.
-// El Engine recibe ALERTA_CLIMA (no corta el riego) y, al cancelarse, ACTIVAR_ESTACION.
+// hilo de alertas de clima (#34): cada segundo mira la tabla alertas y para o reactiva estaciones
+// si está regando termina el riego y después queda fuera de servicio
 void *hilo_alertas_clima(void *arg) {
     (void)arg;
+    char error_clima_anterior[256] = ""; // último error de OpenWeather que avisó WM_W
     while (1) {
         sleep(1);
         sqlite3 *db = NULL;
@@ -694,18 +789,34 @@ void *hilo_alertas_clima(void *arg) {
             continue;
         }
         sqlite3_busy_timeout(db, 2000);
+        // si WM_W no puede consultar el clima lo enseño aquí también (solo cuando cambia)
+        char error_clima[256] = "";
+        sqlite3_stmt *stmt_error = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT error FROM clima WHERE error IS NOT NULL ORDER BY fecha_hora DESC LIMIT 1;", -1, &stmt_error, NULL) == SQLITE_OK &&
+            sqlite3_step(stmt_error) == SQLITE_ROW && sqlite3_column_text(stmt_error, 0) != NULL) {
+            limpiar_texto((const char *)sqlite3_column_text(stmt_error, 0), error_clima, sizeof(error_clima));
+        }
+        sqlite3_finalize(stmt_error);
+        if (strcmp(error_clima, error_clima_anterior) != 0) {
+            if (error_clima[0] != '\0') {
+                printf("[CLIMA] %s\n", error_clima);
+            } else {
+                printf("[CLIMA] WM_W vuelve a recibir el clima de OpenWeather.\n");
+            }
+            snprintf(error_clima_anterior, sizeof(error_clima_anterior), "%s", error_clima);
+        }
         char ids[64][128];
         char estados[64][32];
         char motivos[64][256];
-        int aplicar[64]; // 1 = alerta que se aplica, 0 = alerta cancelada
+        int aplicar[64]; // 1 = alerta que aplico, 0 = cancelada
         int cantidad = 0;
         int ok = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK;
         const char *consultas[2] = {
-            // estaciones con alerta que hay que parar o dejar marcadas (un bloqueo a mano no se marca)
+            // estaciones con alerta que hay que parar o marcar
             "SELECT e.id, e.estado, a.motivo, a.ciudad FROM estaciones e JOIN alertas a ON a.id_ws = e.id "
             "WHERE e.estado = 'DISPONIBLE' OR (e.bloqueo_clima = 0 AND (e.estado IN ('REGANDO', 'FUGA') "
             "OR (e.estado = 'DESCONECTADA' AND e.estado_pre_desconexion != 'FUERA_SERVICIO')));",
-            // estaciones que paró el clima y cuya alerta ya no existe
+            // estaciones que paró el clima y ya no tienen alerta
             "SELECT e.id, e.estado, '', '' FROM estaciones e WHERE e.bloqueo_clima = 1 "
             "AND NOT EXISTS (SELECT 1 FROM alertas a WHERE a.id_ws = e.id);"
         };
@@ -751,7 +862,7 @@ void *hilo_alertas_clima(void *arg) {
             }
             sqlite3_finalize(stmt);
             if (ok) {
-                ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0; // la orden al Engine sale con el cambio de estado o no sale
+                ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0; // la orden se guarda junto con el cambio de estado
             }
         }
         if (cantidad > 0 && ok && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
@@ -783,7 +894,7 @@ void *hilo_alertas_clima(void *arg) {
                 }
             }
         } else {
-            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL); // sin cambios (o con un error): se vuelve a mirar en 1 s
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL); // si no hubo cambios o falló, lo vuelvo a mirar en 1 s
         }
         sqlite3_close(db);
     }
@@ -824,11 +935,25 @@ void *hilo_consumidor_kafka(void *arg) {
             snprintf(payload, sizeof(payload), "%.*s", (int)rkmessage->len, (char *)rkmessage->payload);
             payload[strcspn(payload, "\r\n")] = '\0';
 
-            char *campo1 = strtok(payload, "#");
-            char *campo2 = strtok(NULL, "#");
-            char *campo3 = strtok(NULL, "#");
-            char *campo4 = strtok(NULL, "#");
-            char *campo5 = strtok(NULL, "#");
+            // lo que manda el Engine tiene que venir cifrado (ENC#id#...); lo del FO va en claro
+            char id_kafka[128] = "";
+            if (strncmp(payload, "ENC#", 4) == 0) {
+                if (descifrar_trama_estacion(payload, sizeof(payload), id_kafka, sizeof(id_kafka), NULL) != 0) {
+                    payload[0] = '\0'; // no se entiende: lo descarto sin tocar nada
+                }
+            } else if (strncmp(payload, "TELEMETRIA#", 11) == 0 || strncmp(payload, "FIN_RIEGO#", 10) == 0 ||
+                       strstr(payload, "#INICIO_RIEGO#") != NULL) {
+                printf(">>> Mensaje del Engine sin cifrar rechazado: %s <<<\n", payload);
+                auditar("WS", "", NULL, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensaje del Engine por Kafka sin cifrar");
+                payload[0] = '\0';
+            }
+
+            char *resto; // strtok_r: los hilos de las estaciones también trocean mensajes a la vez
+            char *campo1 = strtok_r(payload, "#", &resto);
+            char *campo2 = strtok_r(NULL, "#", &resto);
+            char *campo3 = strtok_r(NULL, "#", &resto);
+            char *campo4 = strtok_r(NULL, "#", &resto);
+            char *campo5 = strtok_r(NULL, "#", &resto);
 
             if (campo1 && campo2) {
                 // caso A: Telemetría en tiempo real enviada por WM_WS_E (TELEMETRIA#ID_EST#CAUDAL_LPM#VOLUMEN_L)
@@ -923,6 +1048,10 @@ void *hilo_consumidor_kafka(void *arg) {
                         procesado_ok = 0;
                     } else {
                         printf("[CENTRAL] Fin de riego recibido para %s.\n", campo2);
+                        char detalle[256];
+                        snprintf(detalle, sizeof(detalle), "Fin de riego (causa %s, %s L, %s s)",
+                                 campo5 ? campo5 : "NORMAL", campo3 ? campo3 : "0", campo4 ? campo4 : "0");
+                        auditar("WS", campo2, NULL, "FIN_RIEGO", campo2, "OK", detalle);
                     }
                 }
                 else if (strcmp(campo2, "LISTAR") == 0) {
@@ -986,6 +1115,8 @@ void *hilo_consumidor_kafka(void *arg) {
                         sqlite3_close(db);
                         if (!lista_ok) {
                             procesado_ok = 0;
+                        } else {
+                            auditar("FO", campo1, campo3, "LISTAR", "", "OK", "Consulta de estaciones disponibles"); // campo3 = ip del FO
                         }
                     }
                     else {
@@ -996,7 +1127,7 @@ void *hilo_consumidor_kafka(void *arg) {
                 else {
                     char *id_operario = campo1;
                     char *id_estacion = campo2;
-                    int segundos_riego = leer_segundos_riego(campo3); // los fija el operario; si no son válidos, se deniega
+                    int segundos_riego = leer_segundos_riego(campo3); // si los segundos no valen se deniega
                     printf("\n[KAFKA] Peticion de riego recibida: Operario %s -> Estacion %s (%d s)\n", id_operario, id_estacion, segundos_riego);
                     sqlite3 *db = NULL;
                     sqlite3_stmt *stmt = NULL;
@@ -1004,7 +1135,7 @@ void *hilo_consumidor_kafka(void *arg) {
                     if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
                         sqlite3_busy_timeout(db, 2000);
                         int operario_autorizado = 0;
-                        const char *resultado_fo = NULL; // lo que se contesta al FO, para guardarlo en operarios
+                        const char *resultado_fo = NULL; // lo que le contesto al FO, para guardarlo en operarios
                         int consulta_operario_ok = sqlite3_prepare_v2(db, "SELECT 1 FROM operarios WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK;
                         if (consulta_operario_ok) {
                             sqlite3_bind_text(stmt, 1, id_operario, -1, SQLITE_TRANSIENT);
@@ -1062,7 +1193,7 @@ void *hilo_consumidor_kafka(void *arg) {
                                 int autorizado = segundos_riego > 0 && sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK;
                                 sqlite3_stmt *stmt_update = NULL;
                                 if (autorizado && sqlite3_prepare_v2(db,
-                                    "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = ?, riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);", // el WHERE estado='DISPONIBLE' hace de cerrojo: si dos operarios piden a la vez, solo uno modifica la fila; con alerta de clima no se autoriza
+                                    "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = ?, riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND incidencia IS NULL AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);", // el WHERE estado='DISPONIBLE' hace de cerrojo: si dos operarios piden a la vez, solo uno modifica la fila; con alerta de clima o con las claves sin coincidir no se autoriza
                                     -1, &stmt_update, NULL) == SQLITE_OK) {
                                     sqlite3_bind_text(stmt_update, 1, id_operario, -1, SQLITE_TRANSIENT);
                                     sqlite3_bind_text(stmt_update, 2, id_estacion, -1, SQLITE_TRANSIENT);
@@ -1144,6 +1275,20 @@ void *hilo_consumidor_kafka(void *arg) {
                             anotar_peticion_operario(db, id_operario, id_estacion, resultado_fo);
                         }
                         sqlite3_close(db);
+                        // auditoría de la petición con la ip del FO (campo4)
+                        if (procesado_ok) {
+                            const char *resultado_auditoria = resultado_fo;
+                            if (resultado_auditoria == NULL) {
+                                resultado_auditoria = "ERROR_OPERARIO";
+                            }
+                            char detalle[256];
+                            snprintf(detalle, sizeof(detalle), "Peticion de riego de %d s: %s", segundos_riego, resultado_auditoria);
+                            const char *ok_error = "ERROR";
+                            if (strcmp(resultado_auditoria, "AUTORIZADO") == 0) {
+                                ok_error = "OK";
+                            }
+                            auditar("FO", id_operario, campo4, "PETICION_RIEGO", id_estacion, ok_error, detalle);
+                        }
                     } else {
                         procesado_ok = 0;
                     }
@@ -1163,7 +1308,61 @@ void *hilo_consumidor_kafka(void *arg) {
     return NULL;
 }
 
-// aplica una orden de Central a una estación o a todas. segundos = duración del riego (solo para la opción 1)
+// opción 4: revoca las claves de una estación, que queda fuera de servicio hasta que su Monitor se autentique otra vez
+// devuelve 1 si se revocaron, 0 si no tenía clave y -1 si falla la BD
+int revocar_claves_estacion(sqlite3 *db, const char *id_estacion) {
+    sqlite3_stmt *stmt = NULL;
+    char operario[128] = "";
+    double volumen = 0.0;
+    int duracion = 0;
+    int tiene_clave = 0;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    const char *consulta = "SELECT e.operario, e.volumen, e.riego_inicio, c.clave_aes IS NOT NULL FROM estaciones e JOIN credenciales c ON c.id_ws = e.id WHERE e.id = ?;";
+    if (sqlite3_prepare_v2(db, consulta, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (sqlite3_column_text(stmt, 0) != NULL) {
+                snprintf(operario, sizeof(operario), "%s", (const char *)sqlite3_column_text(stmt, 0));
+            }
+            volumen = sqlite3_column_double(stmt, 1);
+            if (sqlite3_column_int64(stmt, 2) > 0) {
+                duracion = (int)(time(NULL) - (time_t)sqlite3_column_int64(stmt, 2));
+            }
+            tiene_clave = sqlite3_column_int(stmt, 3);
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (!tiene_clave) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return 0;
+    }
+    // la orden de parada sale cifrada con la clave vieja, antes de borrarla, para que el Engine pare
+    char orden[256];
+    snprintf(orden, sizeof(orden), "%s#FUERA_SERVICIO#DETENER_RIEGO", id_estacion);
+    int ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0;
+    // si regaba para un operario le mando ya el resumen, el FIN_RIEGO del Engine ya no se podrá leer
+    if (ok && operario[0] != '\0' && strcmp(operario, "CENTRAL") != 0 && strcmp(operario, "MANUAL_WS") != 0) {
+        char resumen[512];
+        snprintf(resumen, sizeof(resumen), "%s#%s#FIN_RIEGO (Causa: CLAVES_REVOCADAS, Vol: %.2f L, Tiempo: %d s)",
+                 operario, id_estacion, volumen, duracion);
+        ok = guardar_mensaje_pendiente(db, "wm_respuestas_fo", resumen) == 0;
+    }
+    ok = ok && ejecutar_con_id(db, "UPDATE estaciones SET estado = 'FUERA_SERVICIO', estado_pre_desconexion = 'FUERA_SERVICIO', bloqueo_clave = 1, bloqueo_clima = 0, caudal = 0.0, operario = NULL, riego_inicio = NULL, riego_fin = NULL WHERE id = ?;", id_estacion) == 0;
+    ok = ok && ejecutar_con_id(db, "UPDATE credenciales SET clave_aes = NULL, token = NULL, token_caduca = NULL WHERE id_ws = ?;", id_estacion) == 0;
+    if (ok && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+        char info[256];
+        snprintf(info, sizeof(info), "Claves de %s revocadas: FUERA_SERVICIO hasta que se autentique de nuevo", id_estacion);
+        guardar_ultima_peticion(info);
+        printf(">> Claves de %s revocadas. Queda FUERA_SERVICIO hasta que su Monitor se autentique de nuevo.\n", id_estacion);
+        return 1;
+    }
+    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    return -1;
+}
+
+// aplica una orden de Central a una estación (segundos solo para iniciar riego)
 int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int segundos) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = NULL;
@@ -1171,14 +1370,18 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int
     char info[256];
     int codigo;
 
-    // con una alerta de clima activa no se puede regar ni activar la estación (#34); bloquear a mano quita la
-    // marca del clima (bloqueo_clima = 0) para que al cancelarse la alerta la estación siga bloqueada
+    if (opcion == 4) {
+        return revocar_claves_estacion(db, id_estacion);
+    }
+
+    // con alerta de clima no se puede regar ni activar (#34), ni regar si las claves no coinciden; si bloqueo a mano quito la marca del clima
     if (opcion == 1) {
-        sql = "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = 'CENTRAL', riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
+        sql = "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = 'CENTRAL', riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND incidencia IS NULL AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
     } else if (opcion == 2) {
         sql = "UPDATE estaciones SET estado = CASE WHEN estado = 'DESCONECTADA' THEN 'DESCONECTADA' ELSE 'FUERA_SERVICIO' END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN 'FUERA_SERVICIO' ELSE estado_pre_desconexion END, caudal = 0.0, bloqueo_clima = 0 WHERE id = ?;";
     } else {
-        sql = "UPDATE estaciones SET estado = CASE WHEN estado = 'DESCONECTADA' THEN 'DESCONECTADA' ELSE 'DISPONIBLE' END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ? AND (estado = 'FUERA_SERVICIO' OR (estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO')) AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
+        // con las claves revocadas no se activa: tiene que autenticarse antes
+        sql = "UPDATE estaciones SET estado = CASE WHEN estado = 'DESCONECTADA' THEN 'DESCONECTADA' ELSE 'DISPONIBLE' END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ? AND bloqueo_clave = 0 AND (estado = 'FUERA_SERVICIO' OR (estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO')) AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
     }
 
     if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
@@ -1239,19 +1442,17 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int
     return cambios;
 }
 
-// aplica una orden del mando de Central (1 iniciar riego, 2 bloquear, 3 activar) a una estación o a TODAS.
-// La usan el menú de consola y el panel web; cada estación queda en la auditoría con quién y desde dónde.
-// segundos = duración del riego (solo para la opción 1).
-// Devuelve en cuántas estaciones se ha aplicado (-1 si falla la BD) y deja en total cuántas se eligieron.
+// aplica la orden del menú o del panel a una estación o a TODAS y la apunta en la auditoría
+// devuelve en cuántas se aplicó (-1 si falla la BD) y en total cuántas se eligieron
 int aplicar_orden_central(int opcion, const char *destino, int segundos, const char *id_origen, const char *ip, int *total) {
-    const char *acciones[] = {"", "INICIO_RIEGO", "BLOQUEO", "ACTIVACION"};
-    const char *nombres[] = {"", "iniciar riego", "bloquear", "activar"};
+    const char *acciones[] = {"", "INICIO_RIEGO", "BLOQUEO", "ACTIVACION", "REVOCACION_CLAVES"};
+    const char *nombres[] = {"", "iniciar riego", "bloquear", "activar", "revocar claves"};
     char ids[256][128];
     int cantidad = 0;
     int aplicadas = 0;
     int fallos_bd = 0;
     *total = 0;
-    if (opcion < 1 || opcion > 3) {
+    if (opcion < 1 || opcion > 4) {
         return -1;
     }
     sqlite3 *db = NULL;
@@ -1326,6 +1527,7 @@ void *hilo_menu_central(void *arg) {
         printf("1. Iniciar Riego Manualmente\n");
         printf("2. Bloquear Estación (Fuera de Servicio)\n");
         printf("3. Activar Estación\n");
+        printf("4. Revocar claves de una Estación (queda fuera de servicio)\n");
         printf("Seleccione opción: ");
 
         if (!fgets(entrada, sizeof(entrada), stdin)) {
@@ -1334,7 +1536,7 @@ void *hilo_menu_central(void *arg) {
         }
         int opcion = atoi(entrada);
 
-        if (opcion >= 1 && opcion <= 3) {
+        if (opcion >= 1 && opcion <= 4) {
             printf("Introduzca el ID de la estación o TODAS: ");
             char destino[128];
             if (!fgets(destino, sizeof(destino), stdin)) {
@@ -1343,7 +1545,7 @@ void *hilo_menu_central(void *arg) {
             destino[strcspn(destino, "\r\n")] = '\0';
 
             int segundos = 0;
-            if (opcion == 1) { // el riego dura lo que diga quien lo pide, igual que cuando lo pide un operario
+            if (opcion == 1) { // el riego dura lo que diga quien lo pide
                 printf("Introduzca los segundos de riego: ");
                 char texto_segundos[32];
                 if (!fgets(texto_segundos, sizeof(texto_segundos), stdin)) {
@@ -1372,7 +1574,7 @@ void *hilo_menu_central(void *arg) {
     return NULL;
 }
 
-// envía el bloque entero aunque write lo mande en varios trozos
+// manda todo aunque write lo envíe a trozos
 void enviar_todo(int cli, const char *datos, size_t largo) {
     size_t enviados = 0;
     while (enviados < largo) {
@@ -1384,7 +1586,7 @@ void enviar_todo(int cli, const char *datos, size_t largo) {
     }
 }
 
-// contesta al navegador con un código HTTP y un JSON
+// responde al navegador con un código http y un json
 void responder_json(int cli, int codigo, const char *cabeceras_extra, const char *json) {
     const char *texto = "OK";
     if (codigo == 400) {
@@ -1416,7 +1618,7 @@ void responder_json(int cli, int codigo, const char *cabeceras_extra, const char
     enviar_todo(cli, json, strlen(json));
 }
 
-// busca una cabecera sin distinguir mayúsculas (X-API-Key es lo mismo que x-api-key) y copia su valor
+// busca una cabecera sin mirar mayúsculas y copia su valor
 int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nombre, char *valor, size_t tam) {
     size_t largo_nombre = strlen(nombre);
     const char *linea = strstr(peticion, "\r\n"); // la primera línea es "MÉTODO RUTA HTTP/1.1"
@@ -1432,7 +1634,7 @@ int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nom
                 largo--;
             }
             if (largo >= tam) {
-                return 0; // demasiado largo: mejor no usarlo que cortarlo
+                return 0; // si es muy largo no lo uso
             }
             memcpy(valor, inicio, largo);
             valor[largo] = '\0';
@@ -1443,8 +1645,8 @@ int obtener_cabecera(const char *peticion, size_t fin_cabeceras, const char *nom
     return 0;
 }
 
-// lee la petición completa: primero las cabeceras y después el cuerpo que anuncia Content-Length.
-// Devuelve los bytes leídos, -1 si el cliente corta o tarda demasiado y -2 si no cabe en el búfer
+// lee la petición entera (cabeceras y el cuerpo según Content-Length)
+// devuelve los bytes leídos, -1 si corta o tarda y -2 si no cabe
 int leer_peticion_http(int cli, char *buf, size_t tam, size_t *fin_cabeceras) {
     size_t total = 0;
     char *fin = NULL;
@@ -1480,7 +1682,7 @@ int leer_peticion_http(int cli, char *buf, size_t tam, size_t *fin_cabeceras) {
     return (int)total;
 }
 
-// busca un campo en un JSON sencillo y devuelve dónde empieza su valor (después de los dos puntos), o NULL
+// devuelve dónde empieza el valor de un campo en un json sencillo (o NULL)
 const char *buscar_valor_json(const char *json, const char *campo) {
     char clave[64];
     snprintf(clave, sizeof(clave), "\"%s\"", campo);
@@ -1497,12 +1699,12 @@ const char *buscar_valor_json(const char *json, const char *campo) {
             }
             return q;
         }
-        p = strstr(p + 1, clave); // ese texto era un valor, no el nombre del campo: sigo buscando
+        p = strstr(p + 1, clave); // eso era un valor y no el campo, sigo buscando
     }
     return NULL;
 }
 
-// saca el texto de un campo de un JSON sencillo, por ejemplo {"accion":"BLOQUEAR","destino":"WS-01"}
+// saca el texto de un campo del json, ej {"accion":"BLOQUEAR"}
 int extraer_texto_json(const char *json, const char *campo, char *valor, size_t tam) {
     const char *q = buscar_valor_json(json, campo);
     if (q == NULL || *q != '"') {
@@ -1518,7 +1720,7 @@ int extraer_texto_json(const char *json, const char *campo, char *valor, size_t 
     return 1;
 }
 
-// saca un número entero de un JSON sencillo, por ejemplo "segundos": 120. Devuelve 1 si lo encuentra
+// saca un entero del json, ej "segundos": 120 (devuelve 1 si lo encuentra)
 int extraer_entero_json(const char *json, const char *campo, long *valor) {
     const char *q = buscar_valor_json(json, campo);
     char *fin = NULL;
@@ -1533,7 +1735,7 @@ int extraer_entero_json(const char *json, const char *campo, long *valor) {
     return 1;
 }
 
-// un ID solo puede tener letras, números, guion y guion bajo (WS-01), igual que en API_Central
+// el ID solo puede tener letras, números, - y _ (igual que en la API)
 int id_valido(const char *id) {
     size_t largo = strlen(id);
     if (largo == 0 || largo > 32) {
@@ -1548,18 +1750,7 @@ int id_valido(const char *id) {
     return 1;
 }
 
-// compara las claves en tiempo constante (con su SHA-256), como mismaClave() de API_Central,
-// para que no se pueda adivinar la clave midiendo lo que tarda la respuesta
-int misma_clave(const char *a, const char *b) {
-    unsigned char resumen_a[SHA256_DIGEST_LENGTH];
-    unsigned char resumen_b[SHA256_DIGEST_LENGTH];
-    SHA256((const unsigned char *)a, strlen(a), resumen_a);
-    SHA256((const unsigned char *)b, strlen(b), resumen_b);
-    return CRYPTO_memcmp(resumen_a, resumen_b, SHA256_DIGEST_LENGTH) == 0;
-}
-
-// IP del navegador para la auditoría. En Railway la conexión llega desde su proxy, así que con
-// TRUST_PROXY se usa la primera IP de X-Forwarded-For (lo mismo que hace API_Central)
+// ip del navegador para la auditoría; en Railway (TRUST_PROXY) se coge de X-Forwarded-For
 void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *ip, size_t tam) {
     char reenviada[512];
     const char *confiar_proxy = getenv("TRUST_PROXY");
@@ -1581,18 +1772,17 @@ void ip_cliente_http(int cli, const char *peticion, size_t fin_cabeceras, char *
     snprintf(ip, tam, "N/A");
 }
 
-// POST /api/ordenes: las órdenes del menú de Central desde el panel web, porque en Railway Central no tiene
-// teclado. Cuerpo {"accion": "INICIAR_RIEGO" | "BLOQUEAR" | "ACTIVAR", "destino": "WS-01" | "TODAS"}
-// y la clave del panel (variable CLAVE_PANEL) en la cabecera X-API-Key
+// POST /api/ordenes: el menú de Central desde el panel, porque en Railway no hay teclado
+// cuerpo {"accion": INICIAR_RIEGO|BLOQUEAR|ACTIVAR, "destino": ID|TODAS} y la clave en X-API-Key
 void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, const char *ip) {
     const char *clave_panel = getenv("CLAVE_PANEL");
     if (clave_panel == NULL || clave_panel[0] == '\0') {
         responder_json(cli, 503, NULL, "{\"error\":\"El panel no acepta órdenes: falta la variable CLAVE_PANEL en Central\"}");
         return;
     }
-    // autenticación: sin la clave correcta no se acepta ninguna orden y el intento queda en la auditoría
+    // sin la clave correcta no se acepta nada y queda en la auditoría
     char clave[256];
-    if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || !misma_clave(clave, clave_panel)) {
+    if (!obtener_cabecera(peticion, fin_cabeceras, "X-API-Key", clave, sizeof(clave)) || strcmp(clave, clave_panel) != 0) {
         printf("[PANEL WEB] Orden rechazada desde %s: falta la clave o no es válida.\n", ip);
         auditar("DESCONOCIDO", "", ip, "AUTENTICACION_FALLIDA", "PANEL", "ERROR", "POST /api/ordenes sin clave valida");
         responder_json(cli, 401, NULL, "{\"error\":\"Falta la cabecera X-API-Key o la clave no es válida\"}");
@@ -1610,16 +1800,18 @@ void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, co
             opcion = 2;
         } else if (strcmp(accion, "ACTIVAR") == 0) {
             opcion = 3;
+        } else if (strcmp(accion, "REVOCAR") == 0) {
+            opcion = 4;
         }
     }
     if (strcasecmp(destino, "TODAS") == 0) {
         snprintf(destino, sizeof(destino), "TODAS");
     }
     if (opcion == 0 || (strcmp(destino, "TODAS") != 0 && !id_valido(destino))) {
-        responder_json(cli, 400, NULL, "{\"error\":\"La orden necesita accion (INICIAR_RIEGO, BLOQUEAR o ACTIVAR) y destino (ID de la estación o TODAS)\"}");
+        responder_json(cli, 400, NULL, "{\"error\":\"La orden necesita accion (INICIAR_RIEGO, BLOQUEAR, ACTIVAR o REVOCAR) y destino (ID de la estación o TODAS)\"}");
         return;
     }
-    // para iniciar un riego hay que decir cuánto dura, como cuando lo pide un operario
+    // para iniciar riego hay que mandar los segundos
     int segundos = 0;
     char texto_segundos[32] = "";
     if (opcion == 1) {
@@ -1644,7 +1836,7 @@ void atender_orden_panel(int cli, const char *peticion, size_t fin_cabeceras, co
         int codigo = 200;
         const char *aviso = "";
         if (aplicadas == 0) {
-            codigo = 409; // existe, pero su estado no permite la orden (por ejemplo, regar una estación ocupada)
+            codigo = 409; // existe pero su estado no deja hacer la orden
             aviso = ",\"error\":\"No se ha aplicado: el estado de la estación no lo permite\"";
         }
         char json[512];
@@ -1660,7 +1852,7 @@ void *atender_cliente_http(void *arg) {
     free(arg);
     char req[8192];
     size_t fin_cabeceras = 0;
-    struct timeval espera = {5, 0}; // si el navegador no acaba de enviar la petición en 5 s, se cierra
+    struct timeval espera = {5, 0}; // si el navegador no termina de mandar en 5 s se cierra
     setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &espera, sizeof(espera));
     int n = leer_peticion_http(cli, req, sizeof(req), &fin_cabeceras);
     if (n == -2) {
@@ -1720,7 +1912,14 @@ void *atender_cliente_http(void *arg) {
                         if (op != NULL) {
                             operario_texto = op;
                         }
-                        // alerta de clima de la estación (#34), o null si no tiene
+                        // la ubicación viene del alta en el Registry, la escapo para que unas comillas no rompan el json
+                        char e_id[128];
+                        char e_ubicacion[512];
+                        char e_operario[256];
+                        escapar_json(id_texto, e_id, sizeof(e_id));
+                        escapar_json(ubicacion_texto, e_ubicacion, sizeof(e_ubicacion));
+                        escapar_json(operario_texto, e_operario, sizeof(e_operario));
+                        // alerta de clima (#34) o null
                         char alerta[640] = "null";
                         const char *motivo = (const char *)sqlite3_column_text(stmt, 6);
                         if (motivo != NULL) {
@@ -1742,8 +1941,8 @@ void *atender_cliente_http(void *arg) {
                         len += snprintf(json + len, sizeof(json) - len,
                                         "%s{\"id\":\"%s\",\"ubicacion\":\"%s\",\"estado\":\"%s\","
                                         "\"caudal\":%.2f,\"volumen\":%.2f,\"operario\":\"%s\",\"alerta\":%s}",
-                                        separador, id_texto, ubicacion_texto, estado_texto,
-                                        caudal, vol, operario_texto, alerta);
+                                        separador, e_id, e_ubicacion, estado_texto,
+                                        caudal, vol, e_operario, alerta);
                         primero = 0;
                     }
                     sqlite3_finalize(stmt);
@@ -1841,18 +2040,122 @@ void *hilo_http_panel(void *arg) {
     return NULL;
 }
 
-// clave con la que se cifra lo que se habla con una estación (#26). 0 = hay clave, -1 = no la hay.
-// De momento es la clave de prueba para todas; con la #21 será la clave vigente de esa estación guardada
-// en la BD, y si no se ha autenticado o se le ha revocado, no hay clave y sus mensajes se rechazan
+// clave para cifrar con una estación: la que le di al autenticarse (está en la BD)
+// 0 si hay clave, -1 si no (sin autenticar o revocada)
 int clave_de_estacion(const char *id_ws, unsigned char clave[CLAVE_BYTES]) {
-    (void)id_ws;
-    clave_de_prueba(clave);
-    return 0;
+    sqlite3 *db = NULL;
+    int resultado = -1;
+    if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 2000);
+        resultado = leer_clave_bd(db, id_ws, clave);
+    }
+    sqlite3_close(db);
+    return resultado;
 }
 
-// #26: descifra un mensaje ENC#<id_ws>#<base64> con la clave de esa estación y comprueba que el mensaje de
-// dentro es de esa misma estación (una estación solo puede hablar en su nombre). Deja el texto en claro en
-// mensaje y el ID en id_ws. Devuelve 0 si es válido; si no, lo anota en la auditoría y devuelve -1
+// autenticación de una estación: AUTH#<id>#<datos> con los datos cifrados con la clave sacada del token del Registry
+// si el token es suyo y no ha caducado, le genero una clave aes nueva y se la mando cifrada con el token
+void autenticar_estacion(const char *id_ws, const char *datos, const char *ip, char *respuesta, size_t tam) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char token[128] = "";
+    sqlite3_int64 caduca = 0;
+    int revocada = 0;
+    int registrada = 0;
+    const char *motivo = NULL;
+    unsigned char clave_token[CLAVE_BYTES];
+    char claro[256];
+    char esperado[160];
+
+    if (sqlite3_open("db_data/water_management.db", &db) != SQLITE_OK || sqlite3_busy_timeout(db, 3000) != SQLITE_OK ||
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        snprintf(respuesta, tam, "STATUS#ERROR#Sin conexion a la BD\n");
+        return;
+    }
+    const char *consulta = "SELECT c.token, c.token_caduca, e.bloqueo_clave FROM credenciales c JOIN estaciones e ON e.id = c.id_ws WHERE c.id_ws = ? AND c.registrada = 1;";
+    if (sqlite3_prepare_v2(db, consulta, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id_ws, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            registrada = 1;
+            if (sqlite3_column_text(stmt, 0) != NULL) {
+                snprintf(token, sizeof(token), "%s", (const char *)sqlite3_column_text(stmt, 0));
+            }
+            caduca = sqlite3_column_int64(stmt, 1);
+            revocada = sqlite3_column_int(stmt, 2);
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (!registrada) {
+        motivo = "la estacion no esta registrada en WM_Registry";
+    } else if (token[0] == '\0') {
+        motivo = "no tiene token del Registry (o ya lo uso)";
+    } else if (caduca < (sqlite3_int64)time(NULL)) {
+        motivo = "el token ha caducado";
+    } else {
+        // si descifra con la clave del token es que la estación tiene ese token (el token no viaja)
+        clave_de_token(token, clave_token);
+        snprintf(esperado, sizeof(esperado), "AUTH#%s", id_ws);
+        if (descifrar(clave_token, id_ws, datos, claro, sizeof(claro)) < 0 || strcmp(claro, esperado) != 0) {
+            motivo = "el token no es valido";
+        }
+    }
+    if (motivo != NULL) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        sqlite3_close(db);
+        OPENSSL_cleanse(clave_token, sizeof(clave_token));
+        printf(">>> Autenticacion de %s denegada: %s <<<\n", id_ws, motivo);
+        char detalle[256];
+        snprintf(detalle, sizeof(detalle), "Autenticacion denegada: %s", motivo);
+        auditar("WS", id_ws, ip, "AUTENTICACION_FALLIDA", "CENTRAL", "ERROR", detalle);
+        snprintf(respuesta, tam, "STATUS#ERROR#Autenticacion denegada: %s\n", motivo);
+        return;
+    }
+
+    // clave nueva y aleatoria, distinta para cada estación; el token ya no vale más (un solo uso)
+    unsigned char clave[CLAVE_BYTES];
+    char clave_b64[64];
+    int ok = generar_aleatorio(clave, CLAVE_BYTES) == 0 && base64_codificar(clave, CLAVE_BYTES, clave_b64, sizeof(clave_b64)) > 0;
+    if (ok && sqlite3_prepare_v2(db, "UPDATE credenciales SET clave_aes = ?, token = NULL, token_caduca = NULL WHERE id_ws = ?;", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, clave_b64, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, id_ws, -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+    } else {
+        ok = 0;
+    }
+    sqlite3_finalize(stmt);
+    // queda esperando el latido; si tenía las claves revocadas, al volver estará disponible
+    ok = ok && ejecutar_con_id(db, "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN bloqueo_clave = 1 THEN 'DISPONIBLE' WHEN estado = 'DESCONECTADA' THEN estado_pre_desconexion ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0, ultimo_latido = 0, bloqueo_clave = 0, incidencia = NULL WHERE id = ?;", id_ws) == 0;
+    if (ok && revocada) {
+        char orden[160];
+        snprintf(orden, sizeof(orden), "%s#ACTIVAR_ESTACION", id_ws); // va cifrada ya con la clave nueva
+        ok = guardar_mensaje_pendiente(db, "wm_ordenes_ws", orden) == 0;
+    }
+    char texto[128];
+    char cifrado[512];
+    snprintf(texto, sizeof(texto), "STATUS#OK#%s", clave_b64);
+    ok = ok && cifrar(clave_token, id_ws, texto, cifrado, sizeof(cifrado)) > 0; // la clave viaja cifrada con el token
+    if (ok && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+        snprintf(respuesta, tam, "ENC#%s#%s\n", id_ws, cifrado);
+        char info[256];
+        snprintf(info, sizeof(info), "Estacion %s autenticada; esperando latido del Monitor", id_ws);
+        guardar_ultima_peticion(info);
+        printf(">>> %s autenticada con su token: clave nueva entregada; esperando latido <<<\n", id_ws);
+        auditar("WS", id_ws, ip, "AUTENTICACION_OK", "CENTRAL", "OK", "Token del Registry valido: clave de cifrado nueva entregada");
+    } else {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(respuesta, tam, "STATUS#ERROR#No se pudo completar la autenticacion\n");
+    }
+    sqlite3_close(db);
+    OPENSSL_cleanse(clave, sizeof(clave));
+    OPENSSL_cleanse(clave_b64, sizeof(clave_b64));
+    OPENSSL_cleanse(texto, sizeof(texto));
+    OPENSSL_cleanse(clave_token, sizeof(clave_token));
+}
+
+// descifra ENC#<id_ws>#<base64> y comprueba que el mensaje es de esa misma estación (#26)
+// devuelve 0 si vale, -2 si la estación no tiene clave y -1 si no se entiende (lo apunto en la auditoría)
 int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_id, const char *ip) {
     unsigned char clave[CLAVE_BYTES];
     char claro[1024];
@@ -1867,25 +2170,36 @@ int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_
     *datos = '\0';
     datos++;
     if (clave_de_estacion(id, clave) != 0) {
-        printf(">>> Mensaje de %s rechazado: la estacion no tiene clave <<<\n", id);
+        printf(">>> Mensaje de %s rechazado: no tiene clave (sin autenticar o revocada) <<<\n", id);
         auditar("WS", id, ip, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "La estacion no tiene clave (sin autenticar o revocada)");
-        return -1;
+        return -2;
     }
     int n = descifrar(clave, id, datos, claro, sizeof(claro));
     OPENSSL_cleanse(clave, sizeof(clave));
     if (n < 0) {
-        printf(">>> Mensaje de %s rechazado: no se puede descifrar (posible ataque) <<<\n", id);
-        auditar("WS", id, ip, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Posible ataque: no se puede descifrar (clave incorrecta o mensaje modificado)");
+        // claves distintas en los dos extremos o mensaje modificado: aviso solo la primera vez
+        char texto[256];
+        snprintf(texto, sizeof(texto), "Imposible conectar con WS %s. Mensajes no comprensibles.", id);
+        if (marcar_incidencia(id, texto)) {
+            printf(">>> %s (clave incorrecta o mensaje modificado) <<<\n", texto);
+            auditar("WS", id, ip, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensajes no comprensibles: clave incorrecta o mensaje modificado (posible ataque)");
+        }
         return -1;
     }
     claro[strcspn(claro, "\r\n")] = '\0';
     snprintf(copia, sizeof(copia), "%s", claro);
-    strtok(copia, "#");
-    char *id_dentro = strtok(NULL, "#");
-    if (id_dentro == NULL || strcmp(id_dentro, id) != 0) {
+    // el id de dentro va en el primer campo (WS-01#INICIO_RIEGO...) o en el segundo (LATIDO#WS-01...)
+    char *resto;
+    char *primero = strtok_r(copia, "#", &resto);
+    char *segundo = strtok_r(NULL, "#", &resto);
+    if ((primero == NULL || strcmp(primero, id) != 0) && (segundo == NULL || strcmp(segundo, id) != 0)) {
         printf(">>> Mensaje de %s rechazado: habla en nombre de otra estacion <<<\n", id);
         auditar("WS", id, ip, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Posible suplantacion: el mensaje cifrado es de otra estacion");
         return -1;
+    }
+    if (marcar_incidencia(id, NULL)) {
+        printf(">>> Comunicacion con WS %s restablecida: las claves vuelven a ser correctas <<<\n", id);
+        auditar("WS", id, ip, "COMUNICACION_RESTABLECIDA", "CENTRAL", "OK", "Las claves vuelven a coincidir");
     }
     snprintf(id_ws, tam_id, "%s", id);
     snprintf(mensaje, tam, "%s", claro);
@@ -1893,7 +2207,7 @@ int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_
     return 0;
 }
 
-// #26: la respuesta a una estación va cifrada con su clave (ENC#<id_ws>#<base64>)
+// cifra la respuesta a la estación con su clave (#26)
 void cifrar_respuesta_estacion(const char *id_ws, char *respuesta, size_t tam) {
     unsigned char clave[CLAVE_BYTES];
     char texto[512];
@@ -1908,17 +2222,207 @@ void cifrar_respuesta_estacion(const char *id_ws, char *respuesta, size_t tam) {
     OPENSSL_cleanse(clave, sizeof(clave));
 }
 
+// datos que le paso al hilo de cada Monitor
+struct conexion_monitor {
+    int socket;
+    char ip[INET_ADDRSTRLEN];
+};
+
+// atiende la conexión de un Monitor en su propio hilo
+// antes era un proceso hijo con fork, pero al hacer fork con otros hilos usando SQLite
+// el hijo podía quedarse bloqueado para siempre y el Monitor no recibía respuesta
+void *atender_monitor(void *arg) {
+    struct conexion_monitor *conexion = (struct conexion_monitor *)arg;
+    int s2 = conexion->socket;
+    char ip_cliente[INET_ADDRSTRLEN]; // ip de la estación para la auditoría
+    snprintf(ip_cliente, sizeof(ip_cliente), "%s", conexion->ip);
+    free(conexion);
+
+    char mensaje[1024], respuesta[1024];
+    int recibidos;
+    char *tipo_mensaje, *id_estacion, *ubicacion;
+    char *resto; // para strtok_r (strtok no se puede usar desde varios hilos a la vez)
+
+
+    recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
+    if (recibidos > 0) {
+        mensaje[recibidos] = '\0';
+        mensaje[strcspn(mensaje, "\r\n")] = '\0';
+        printf("Mensaje TCP recibido [%d]: %s\n", recibidos, mensaje);
+
+        // LATIDO, AVERIA y REPARADO tienen que venir cifrados con la clave de la estación
+        // AUTH va cifrado con la clave sacada del token del Registry
+        char id_cifrado[64] = "";
+        int rechazado = 0; // 1 = ya tengo la respuesta y no hay que procesar nada más
+        if (strncmp(mensaje, "ENC#", 4) == 0) {
+            int descifrado = descifrar_trama_estacion(mensaje, sizeof(mensaje), id_cifrado, sizeof(id_cifrado), ip_cliente);
+            if (descifrado == -2) {
+                rechazado = 1; // no toco el estado de la estación
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#CLAVE_REVOCADA\n");
+            } else if (descifrado != 0) {
+                rechazado = 1;
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#NO_COMPRENSIBLE\n");
+            }
+        } else if (strncmp(mensaje, "AUTH#", 5) == 0) {
+            char *id_auth = mensaje + 5;
+            char *datos_auth = strchr(id_auth, '#');
+            if (datos_auth != NULL && datos_auth != id_auth && datos_auth - id_auth < 64) {
+                *datos_auth = '\0';
+                autenticar_estacion(id_auth, datos_auth + 1, ip_cliente, respuesta, sizeof(respuesta));
+            } else {
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
+            }
+            rechazado = 1; // la respuesta ya está hecha
+        } else {
+            char copia[1024];
+            snprintf(copia, sizeof(copia), "%s", mensaje);
+            strtok_r(copia, "#", &resto);
+            const char *quien = strtok_r(NULL, "#", &resto);
+            if (quien == NULL) {
+                quien = "";
+            }
+            rechazado = 1;
+            printf(">>> Mensaje sin cifrar rechazado (%s) <<<\n", ip_cliente);
+            auditar("WS", quien, ip_cliente, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensaje sin cifrar rechazado");
+            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Los mensajes tienen que ir cifrados\n");
+        }
+
+        tipo_mensaje = strtok_r(mensaje, "#", &resto);
+        id_estacion = strtok_r(NULL, "#", &resto);
+        ubicacion = strtok_r(NULL, "#", &resto);
+
+        if (!rechazado && tipo_mensaje != NULL && id_estacion != NULL) {
+            if (strcmp(tipo_mensaje, "LATIDO") == 0) { // cada latido actualiza ultimo_latido y saca a la estación de DESCONECTADA
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    const char *estado_latido = "OK";
+                    if (ubicacion != NULL && strcmp(ubicacion, "FUGA") == 0) {
+                        estado_latido = "FUGA";
+                    }
+                    if (strcmp(estado_latido, "FUGA") == 0) {
+                        int fuga = registrar_averia_central(db, id_estacion, "FUGA");
+                        if (fuga >= 0) {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
+                        } else {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo guardar la fuga\n");
+                        }
+                        if (fuga == 1) {
+                            auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", "El latido del Monitor avisa de FUGA");
+                        }
+                    } else {
+                        // miro si estaba desconectada para avisar de que vuelve
+                        int volvia = 0;
+                        sqlite3_stmt *stmt_antes = NULL;
+                        if (sqlite3_prepare_v2(db, "SELECT 1 FROM estaciones WHERE id = ? AND estado = 'DESCONECTADA';", -1, &stmt_antes, NULL) == SQLITE_OK) {
+                            sqlite3_bind_text(stmt_antes, 1, id_estacion, -1, SQLITE_TRANSIENT);
+                            volvia = sqlite3_step(stmt_antes) == SQLITE_ROW;
+                        }
+                        sqlite3_finalize(stmt_antes);
+                        if (volvia) {
+                            printf(">>> WS %s conectada: vuelven a llegar sus latidos <<<\n", id_estacion);
+                            auditar("WS", id_estacion, ip_cliente, "CAMBIO_ESTADO", id_estacion, "OK", "Vuelven a llegar latidos: sale de DESCONECTADA");
+                        }
+                        sqlite3_stmt *stmt = NULL;
+                        const char *sql_latido = "UPDATE estaciones SET ultimo_latido = CAST(strftime('%s','now') AS INTEGER), estado = CASE WHEN estado = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN operario IS NOT NULL THEN 'REGANDO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' WHEN estado = 'FUGA' THEN 'DISPONIBLE' ELSE estado END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ?;";
+                        if (sqlite3_prepare_v2(db, sql_latido, -1, &stmt, NULL) == SQLITE_OK) {
+                            sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
+                            if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0) {
+                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
+                            } else {
+                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
+                            }
+                        } else {
+                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al procesar latido\n");
+                        }
+                        sqlite3_finalize(stmt);
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else if (strcmp(tipo_mensaje, "AVERIA") == 0) { // el Monitor avisa de fuga o de Engine caído; la estación pasa a FUGA y se avisa al FO si estaba regando
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    const char *causa = ubicacion;
+                    if (causa == NULL || causa[0] == '\0') {
+                        causa = "FUGA";
+                    }
+                    int fuga = registrar_averia_central(db, id_estacion, causa);
+                    if (fuga >= 0) {
+                        char info[256];
+                        snprintf(info, sizeof(info), "Alerta TCP: Estación %s reporta %s", id_estacion, causa);
+                        guardar_ultima_peticion(info);
+                        printf(">>> BD: Estacion %s reporta %s <<<\n", id_estacion, causa);
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Incidencia registrada\n");
+                        if (fuga == 1) {
+                            char detalle[128];
+                            snprintf(detalle, sizeof(detalle), "Averia avisada por el Monitor: %s", causa);
+                            auditar("WS", id_estacion, ip_cliente, "FUGA", id_estacion, "ERROR", detalle);
+                        }
+                    } else {
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la incidencia\n");
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else if (strcmp(tipo_mensaje, "REPARADO") == 0) {
+                sqlite3 *db = NULL;
+                if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 2000);
+                    if (registrar_reparacion_central(db, id_estacion) == 0) {
+                        char info[256];
+                        snprintf(info, sizeof(info), "Aviso TCP: Estación %s REPARADA (DISPONIBLE)", id_estacion);
+                        guardar_ultima_peticion(info);
+                        printf(">>> BD: Estacion %s reporta que ha sido REPARADA (estado -> DISPONIBLE) <<<\n", id_estacion);
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion actualizada a DISPONIBLE\n");
+                        auditar("WS", id_estacion, ip_cliente, "REPARACION", id_estacion, "OK", "El Monitor avisa de que la estacion esta reparada");
+                    } else {
+                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la reparacion\n");
+                    }
+                    sqlite3_close(db);
+                } else {
+                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
+                }
+            }
+            else {
+                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Comando no reconocido\n");
+            }
+        } else if (!rechazado) {
+            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
+        }
+        if (!rechazado && id_cifrado[0] != '\0') {
+            cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // respondo con la misma clave
+        }
+
+        size_t enviados_respuesta = 0; // bucle por si write no envía la respuesta completa de una vez
+        size_t longitud_respuesta = strlen(respuesta);
+        while (enviados_respuesta < longitud_respuesta) {
+            ssize_t enviados = write(s2, respuesta + enviados_respuesta,
+                                     longitud_respuesta - enviados_respuesta);
+            if (enviados <= 0) {
+                break;
+            }
+            enviados_respuesta += (size_t)enviados;
+        }
+    }
+
+    close(s2);
+    return NULL;
+}
+
 // inicializa la base de datos, Kafka y los hilos de Central
 int main(int argc, char *argv[]) {
     setbuf(stdout, NULL);
 
     struct sockaddr_in dir_servidor, dir_cliente;
     unsigned int long_dir_cliente;
-    int s2, proceso;
+    int s2;
     int opt = 1;
-    char mensaje[1024], respuesta[1024];
-    int recibidos;
-    char *tipo_mensaje, *id_estacion, *ubicacion;
 
     if (argc < 3) {
         fprintf(stderr, "Uso: %s <PUERTO> <IP_KAFKA> [PUERTO_HTTP]\n", argv[0]);
@@ -1967,8 +2471,7 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGINT, finalizar);
-    signal(SIGCHLD, SIG_IGN);
-    signal(SIGPIPE, SIG_IGN); // si el navegador corta antes de recibir la respuesta, write falla en vez de cerrar Central
+    signal(SIGPIPE, SIG_IGN); // si el navegador corta antes, write da error en vez de tumbar Central
 
     sqlite3 *db_init = NULL;
     if (sqlite3_open("db_data/water_management.db", &db_init) != SQLITE_OK) {
@@ -1992,7 +2495,7 @@ int main(int argc, char *argv[]) {
                              "ultimo_latido INTEGER DEFAULT 0, "
                              "riego_inicio INTEGER DEFAULT NULL, "
                              "riego_fin INTEGER DEFAULT NULL, "
-                             "bloqueo_clima INTEGER DEFAULT 0);" // 1 = parada (o a punto de pararse) por una alerta de clima
+                             "bloqueo_clima INTEGER DEFAULT 0);" // 1 = parada por alerta de clima
                              "CREATE TABLE IF NOT EXISTS operarios ("
                              "id TEXT PRIMARY KEY, "
                              "nombre TEXT, "
@@ -2005,14 +2508,32 @@ int main(int argc, char *argv[]) {
                              "payload TEXT NOT NULL, "
                              "creado INTEGER NOT NULL, "
                              "entregado INTEGER NOT NULL DEFAULT 0);"
-                             // alertas de clima que WM_W crea y borra por API_Central (una por estación)
+                             // alertas que WM_W crea y borra por la API
                              "CREATE TABLE IF NOT EXISTS alertas ("
                              "id_ws TEXT PRIMARY KEY, "
                              "motivo TEXT NOT NULL, "
                              "ciudad TEXT NOT NULL, "
                              "temperatura REAL, "
                              "fecha_hora TEXT NOT NULL);"
-                             // auditoría (#30): los triggers impiden modificar o borrar eventos, solo se añaden
+                             // credenciales que da el Registry, el token caducable y la clave aes de cada estación
+                             "CREATE TABLE IF NOT EXISTS credenciales ("
+                             "id_ws TEXT PRIMARY KEY, "
+                             "ubicacion TEXT NOT NULL, "
+                             "token_registro TEXT NOT NULL, "
+                             "clave_aes TEXT DEFAULT NULL, "
+                             "registrada INTEGER DEFAULT 1, "
+                             "fecha_registro INTEGER NOT NULL, "
+                             "token TEXT DEFAULT NULL, "
+                             "token_caduca INTEGER DEFAULT NULL);"
+                             // último clima de cada estación que manda WM_W (o el error si no pudo)
+                             "CREATE TABLE IF NOT EXISTS clima ("
+                             "id_ws TEXT PRIMARY KEY, "
+                             "ciudad TEXT, "
+                             "temperatura REAL, "
+                             "descripcion TEXT, "
+                             "error TEXT, "
+                             "fecha_hora TEXT NOT NULL);"
+                             // auditoría (#30): con los triggers no se puede modificar ni borrar
                              "CREATE TABLE IF NOT EXISTS auditoria ("
                              "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                              "fecha_hora TEXT NOT NULL, "
@@ -2061,7 +2582,20 @@ int main(int argc, char *argv[]) {
     if (init_ok && asegurar_columna(db_init, "estaciones", "bloqueo_clima", "INTEGER DEFAULT 0") != 0) {
         init_ok = 0;
     }
-    // última actividad de cada operario (para GET /api/operarios); se añaden si la BD es de antes
+    // 1 = claves revocadas; incidencia = error de comunicación que ve el Front
+    if (init_ok && asegurar_columna(db_init, "estaciones", "bloqueo_clave", "INTEGER DEFAULT 0") != 0) {
+        init_ok = 0;
+    }
+    if (init_ok && asegurar_columna(db_init, "estaciones", "incidencia", "TEXT DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    if (init_ok && asegurar_columna(db_init, "credenciales", "token", "TEXT DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    if (init_ok && asegurar_columna(db_init, "credenciales", "token_caduca", "INTEGER DEFAULT NULL") != 0) {
+        init_ok = 0;
+    }
+    // última actividad de cada operario (para la API); se añaden si la BD es vieja
     if (init_ok && asegurar_columna(db_init, "operarios", "ultima_peticion", "INTEGER DEFAULT NULL") != 0) {
         init_ok = 0;
     }
@@ -2080,7 +2614,7 @@ int main(int argc, char *argv[]) {
         init_ok = 0;
     }
     if (init_ok) { // al arrancar todas quedan DESCONECTADA hasta que llegue un latido 
-        const char *sql_seed = "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN COALESCE(estado_pre_desconexion, 'DISPONIBLE') ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0, ultimo_latido = 0;";
+        const char *sql_seed = "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN COALESCE(estado_pre_desconexion, 'DISPONIBLE') ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0, ultimo_latido = 0 WHERE bloqueo_clave = 0;"; // las revocadas siguen fuera de servicio
         if (sqlite3_exec(db_init, sql_seed, NULL, NULL, &err_init) != SQLITE_OK) {
             const char *detalle_error = err_init;
             if (detalle_error == NULL) {
@@ -2121,207 +2655,18 @@ int main(int argc, char *argv[]) {
         s2 = accept(s, (struct sockaddr *)&dir_cliente, &long_dir_cliente);
         if (s2 == -1) { continue; }
 
-        proceso = fork(); // un proceso hijo por conexión: Central atiende a varios Monitores a la vez (servidor concurrente)
-        if (proceso == -1) { perror("Error al crear proceso"); close(s2); continue; }
-
-        if (proceso == 0) {
-            close(s);
-            if (s_http != -1) {
-                close(s_http);
-            }
-
-            char *ip_cliente = inet_ntoa(dir_cliente.sin_addr); // IP de la estación, para la auditoría
-
-            recibidos = read(s2, mensaje, sizeof(mensaje) - 1);
-            if (recibidos > 0) {
-                mensaje[recibidos] = '\0';
-                mensaje[strcspn(mensaje, "\r\n")] = '\0';
-                printf("Mensaje TCP recibido [%d]: %s\n", recibidos, mensaje);
-
-                // #26: LATIDO, AVERIA y REPARADO tienen que llegar cifrados (ENC#<id_ws>#<base64>). Solo el
-                // REGISTRO, que es la autenticación (lo sustituye la #21), puede venir en claro
-                char id_cifrado[64] = "";
-                int rechazado = 0;
-                if (strncmp(mensaje, "ENC#", 4) == 0) {
-                    if (descifrar_trama_estacion(mensaje, sizeof(mensaje), id_cifrado, sizeof(id_cifrado), ip_cliente) != 0) {
-                        rechazado = 1; // no se toca el estado de la estación
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Mensaje cifrado no valido\n");
-                    }
-                } else if (strncmp(mensaje, "REGISTRO#", 9) != 0) {
-                    char copia[1024];
-                    snprintf(copia, sizeof(copia), "%s", mensaje);
-                    strtok(copia, "#");
-                    const char *quien = strtok(NULL, "#");
-                    if (quien == NULL) {
-                        quien = "";
-                    }
-                    rechazado = 1;
-                    printf(">>> Mensaje sin cifrar rechazado (%s) <<<\n", ip_cliente);
-                    auditar("WS", quien, ip_cliente, "MENSAJE_RECHAZADO", "CENTRAL", "ERROR", "Mensaje sin cifrar rechazado");
-                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Los mensajes tienen que ir cifrados\n");
-                }
-
-                tipo_mensaje = strtok(mensaje, "#");
-                id_estacion = strtok(NULL, "#");
-                ubicacion = strtok(NULL, "#");
-
-                if (!rechazado && tipo_mensaje != NULL && id_estacion != NULL) {
-                    if (strcmp(tipo_mensaje, "REGISTRO") == 0 && ubicacion != NULL) { // solo se acepta si el ID está en estaciones.txt; si no, responde STATUS#ERROR (WS no autorizada)
-                        sqlite3 *db;
-
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            sqlite3_stmt *stmt = NULL;
-                            char ubicacion_autorizada[256] = "";
-                            int autorizada = 0;
-                            if (sqlite3_prepare_v2(db, "SELECT ubicacion FROM estaciones WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK) {
-                                sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
-                                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                                    const unsigned char *valor = sqlite3_column_text(stmt, 0);
-                                    const char *ubicacion_texto = "";
-                                    if (valor != NULL) {
-                                        ubicacion_texto = (const char *)valor;
-                                    }
-                                    snprintf(ubicacion_autorizada, sizeof(ubicacion_autorizada), "%s", ubicacion_texto);
-                                    autorizada = 1;
-                                }
-                            }
-                            sqlite3_finalize(stmt);
-                            stmt = NULL;
-
-                            if (autorizada && sqlite3_prepare_v2(db,
-                                                                 "UPDATE estaciones SET estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' THEN estado_pre_desconexion ELSE estado END, estado = 'DESCONECTADA', caudal = 0.0, ultimo_latido = 0 WHERE id = ?;",
-                                                                 -1, &stmt, NULL) == SQLITE_OK) {
-                                sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
-                                if (sqlite3_step(stmt) == SQLITE_DONE) {
-                                    char info[512];
-                                    snprintf(info, sizeof(info), "Estación %s (%s) conectando con Central", id_estacion, ubicacion_autorizada);
-                                    guardar_ultima_peticion(info);
-                                    printf(">>> BD: Estación %s (%s) autorizada; esperando latido del Monitor <<<\n", id_estacion, ubicacion_autorizada);
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion autorizada correctamente\n");
-                                    char detalle[512];
-                                    snprintf(detalle, sizeof(detalle), "REGISTRO aceptado (%s)", ubicacion_autorizada);
-                                    auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_OK", "CENTRAL", "OK", detalle);
-                                } else {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al actualizar estacion\n");
-                                    auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_FALLIDA", "CENTRAL", "ERROR", "REGISTRO: fallo al actualizar la estacion en la BD");
-                                }
-                            } else if (!autorizada) {
-                                printf(">>> REGISTRO RECHAZADO: estación %s no autorizada <<<\n", id_estacion);
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
-                                auditar("WS", id_estacion, ip_cliente, "AUTENTICACION_FALLIDA", "CENTRAL", "ERROR", "REGISTRO rechazado: estacion no autorizada");
-                            } else {
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al preparar registro\n");
-                            }
-                            if (stmt != NULL) {
-                                sqlite3_finalize(stmt);
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else if (strcmp(tipo_mensaje, "LATIDO") == 0) { // cada latido actualiza ultimo_latido y saca a la estación de DESCONECTADA
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            const char *estado_latido = "OK";
-                            if (ubicacion != NULL && strcmp(ubicacion, "FUGA") == 0) {
-                                estado_latido = "FUGA";
-                            }
-                            if (strcmp(estado_latido, "FUGA") == 0) {
-                                if (registrar_averia_central(db, id_estacion, "FUGA") == 0) {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
-                                } else {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo guardar la fuga\n");
-                                }
-                            } else {
-                                sqlite3_stmt *stmt = NULL;
-                                const char *sql_latido = "UPDATE estaciones SET ultimo_latido = CAST(strftime('%s','now') AS INTEGER), estado = CASE WHEN estado = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN operario IS NOT NULL THEN 'REGANDO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' WHEN estado = 'FUGA' THEN 'DISPONIBLE' ELSE estado END, estado_pre_desconexion = CASE WHEN estado = 'DESCONECTADA' AND estado_pre_desconexion = 'FUERA_SERVICIO' THEN 'FUERA_SERVICIO' WHEN estado = 'DESCONECTADA' THEN 'DISPONIBLE' ELSE estado_pre_desconexion END WHERE id = ?;";
-                                if (sqlite3_prepare_v2(db, sql_latido, -1, &stmt, NULL) == SQLITE_OK) {
-                                    sqlite3_bind_text(stmt, 1, id_estacion, -1, SQLITE_TRANSIENT);
-                                    if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0) {
-                                        snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Latido recibido\n");
-                                    } else {
-                                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Estacion no autorizada\n");
-                                    }
-                                } else {
-                                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Fallo al procesar latido\n");
-                                }
-                                sqlite3_finalize(stmt);
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else if (strcmp(tipo_mensaje, "AVERIA") == 0) { // el Monitor avisa de fuga o de Engine caído; la estación pasa a FUGA y se avisa al FO si estaba regando
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            const char *causa = ubicacion;
-                            if (causa == NULL || causa[0] == '\0') {
-                                causa = "FUGA";
-                            }
-                            if (registrar_averia_central(db, id_estacion, causa) == 0) {
-                                char info[256];
-                                snprintf(info, sizeof(info), "Alerta TCP: Estación %s reporta %s", id_estacion, causa);
-                                guardar_ultima_peticion(info);
-                                printf(">>> BD: Estacion %s reporta %s <<<\n", id_estacion, causa);
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Incidencia registrada\n");
-                            } else {
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la incidencia\n");
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else if (strcmp(tipo_mensaje, "REPARADO") == 0) {
-                        sqlite3 *db = NULL;
-                        if (sqlite3_open("db_data/water_management.db", &db) == SQLITE_OK) {
-                            sqlite3_busy_timeout(db, 2000);
-                            if (registrar_reparacion_central(db, id_estacion) == 0) {
-                                char info[256];
-                                snprintf(info, sizeof(info), "Aviso TCP: Estación %s REPARADA (DISPONIBLE)", id_estacion);
-                                guardar_ultima_peticion(info);
-                                printf(">>> BD: Estacion %s reporta que ha sido REPARADA (estado -> DISPONIBLE) <<<\n", id_estacion);
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#OK#Estacion actualizada a DISPONIBLE\n");
-                            } else {
-                                snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#No se pudo registrar la reparacion\n");
-                            }
-                            sqlite3_close(db);
-                        } else {
-                            snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Sin conexion a la BD\n");
-                        }
-                    }
-                    else {
-                        snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Comando no reconocido\n");
-                    }
-                } else if (!rechazado) {
-                    snprintf(respuesta, sizeof(respuesta), "STATUS#ERROR#Formato de trama incorrecto\n");
-                }
-                if (!rechazado && id_cifrado[0] != '\0') {
-                    cifrar_respuesta_estacion(id_cifrado, respuesta, sizeof(respuesta)); // se contesta con la misma clave
-                }
-
-                size_t enviados_respuesta = 0; // bucle por si write no envía la respuesta completa de una vez
-                size_t longitud_respuesta = strlen(respuesta);
-                while (enviados_respuesta < longitud_respuesta) {
-                    ssize_t enviados = write(s2, respuesta + enviados_respuesta,
-                                             longitud_respuesta - enviados_respuesta);
-                    if (enviados <= 0) {
-                        break;
-                    }
-                    enviados_respuesta += (size_t)enviados;
-                }
-            }
-
+        // cada Monitor en su propio hilo: Central atiende a varios a la vez (servidor concurrente)
+        struct conexion_monitor *conexion = malloc(sizeof(struct conexion_monitor));
+        if (conexion == NULL) { close(s2); continue; }
+        conexion->socket = s2;
+        snprintf(conexion->ip, sizeof(conexion->ip), "%s", inet_ntoa(dir_cliente.sin_addr));
+        pthread_t hilo_monitor;
+        if (pthread_create(&hilo_monitor, NULL, atender_monitor, conexion) != 0) {
             close(s2);
-            exit(0);
-        } else {
-            close(s2);
+            free(conexion);
+            continue;
         }
+        pthread_detach(hilo_monitor);
     }
     close(s);
     return 0;
