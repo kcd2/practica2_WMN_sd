@@ -23,6 +23,7 @@ int s_monitor = -1;
 int monitor_conectado = 0;
 int central_disponible = 0;
 int central_estado_recibido = 0;
+int claves_mal_antes = 0; // 1 = el Monitor me ha dicho que las claves con Central no coinciden
 int estado_fuga = 0;   // 0 = OK, 1 = FUGA (KO)
 int abortar_riego = 0; // 1 = parada ordenada por Central o manual (sin ser fuga)
 int regando = 0;
@@ -393,14 +394,23 @@ void *hilo_conexion_monitor(void *arg)
 
             buffer[n] = '\0';
             buffer[strcspn(buffer, "\r\n")] = '\0';
-            // el ping es <PING|DETENER_FUGA|RESTABLECER>#<CENTRAL_OK|CENTRAL_KO>#<clave en base64|SIN_CLAVE>
+            // el ping es <PING|DETENER_FUGA|RESTABLECER>#<CENTRAL_OK|CENTRAL_KO|CENTRAL_CLAVES_MAL>#<clave en base64|SIN_CLAVE>
             char *comando = strtok(buffer, "#");
             char *estado_central = strtok(NULL, "#");
             char *clave_b64 = strtok(NULL, "#");
             int central_antes;
+            // aviso del error de claves solo cuando empieza, no en cada ping
+            int claves_mal_ahora = estado_central != NULL && strcmp(estado_central, "CENTRAL_CLAVES_MAL") == 0;
+            if (claves_mal_ahora && !claves_mal_antes) {
+                printf("[ENGINE] Mensajes con WM_Central no comprensibles (las claves no coinciden): no acepto riegos nuevos.\n");
+            }
+            claves_mal_antes = claves_mal_ahora;
             pthread_mutex_lock(&mutex_estado_engine);
             central_antes = central_estado_recibido ? central_disponible : -1;
-            if (estado_central != NULL && strcmp(estado_central, "CENTRAL_KO") == 0) { // el Monitor me dice en cada ping si Central está viva; sin Central no acepto riegos nuevos
+            if (claves_mal_ahora) {
+                central_disponible = 0;
+                central_estado_recibido = 1;
+            } else if (estado_central != NULL && strcmp(estado_central, "CENTRAL_KO") == 0) { // el Monitor me dice en cada ping si Central está viva; sin Central no acepto riegos nuevos
                 central_disponible = 0;
                 central_estado_recibido = 1;
             } else if (estado_central != NULL && strcmp(estado_central, "CENTRAL_OK") == 0) {
@@ -409,7 +419,7 @@ void *hilo_conexion_monitor(void *arg)
             }
             int central_ahora = central_disponible;
             pthread_mutex_unlock(&mutex_estado_engine);
-            if (central_antes != central_ahora && estado_central != NULL) {
+            if (central_antes != central_ahora && estado_central != NULL && !claves_mal_ahora) {
                 if (central_ahora) {
                     printf("[ENGINE] WM_Central disponible.\n");
                 } else {

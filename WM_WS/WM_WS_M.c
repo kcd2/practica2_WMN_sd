@@ -37,6 +37,7 @@ unsigned char clave_estacion[CLAVE_BYTES]; // clave que me da Central al autenti
 int tiene_clave = 0;                       // 0 = sin autenticar o clave revocada
 unsigned char clave_original[CLAVE_BYTES]; // copia para la opción 6 (simular un cambio de clave)
 int clave_cambiada = 0;
+int claves_mal = 0;                        // 1 = Central no entiende mis mensajes (o yo los suyos)
 const unsigned char *clave_auth = NULL;    // clave sacada del token, solo mientras me autentico
 char error_central[200] = "";              // último problema con Central, para avisar solo cuando cambia
 pthread_mutex_t mutex_estado_monitor = PTHREAD_MUTEX_INITIALIZER;
@@ -207,6 +208,9 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
             pthread_mutex_unlock(&mutex_estado_monitor);
             avisar_estado_central("WM_Central ha revocado la clave de esta estacion. Autenticate de nuevo con la opcion 5 del menu.");
         } else if (strcmp(respuesta + 13, "NO_COMPRENSIBLE") == 0) {
+            pthread_mutex_lock(&mutex_estado_monitor);
+            claves_mal = 1;
+            pthread_mutex_unlock(&mutex_estado_monitor);
             avisar_estado_central("Mensajes con WM_Central no comprensibles (las claves no coinciden).");
         } else if (!es_latido) {
             fprintf(stderr, "[MONITOR] WM_Central responde: %s\n", respuesta + 13);
@@ -226,6 +230,7 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
         descifrar(clave, id_estacion, respuesta + largo_prefijo, claro, sizeof(claro)) < 0) {
         avisar_estado_central("Mensajes con WM_Central no comprensibles.");
         pthread_mutex_lock(&mutex_estado_monitor);
+        claves_mal = 1;
         central_conectada = 0;
         pthread_mutex_unlock(&mutex_estado_monitor);
         close(s);
@@ -254,6 +259,7 @@ int enviar_trama_central(const char *mensaje, char *respuesta, int tam_respuesta
     pthread_mutex_lock(&mutex_estado_monitor);
     // Central contestó OK: la marco conectada, el Engine lo sabe por el CENTRAL_OK/KO de cada ping
     central_conectada = 1;
+    claves_mal = 0;
     pthread_mutex_unlock(&mutex_estado_monitor);
     avisar_estado_central("");
     // cerrar el socket
@@ -358,10 +364,12 @@ void *hilo_servidor_engine(void *arg)
             const char *consulta = "PING";
             int comando_actual;
             int central_actual;
+            int claves_actual;
             pthread_mutex_lock(&mutex_estado_monitor);
             comando_actual = comando_engine;
             comando_engine = 0;
             central_actual = central_conectada;
+            claves_actual = claves_mal;
             pthread_mutex_unlock(&mutex_estado_monitor);
 
             if (comando_actual == 1)
@@ -377,6 +385,8 @@ void *hilo_servidor_engine(void *arg)
             const char *estado_central = "CENTRAL_KO";
             if (central_actual) {
                 estado_central = "CENTRAL_OK";
+            } else if (claves_actual) {
+                estado_central = "CENTRAL_CLAVES_MAL"; // así el Engine también enseña el error de claves
             }
             // en cada ping le paso al Engine la clave que me dio Central (va por el socket local del mismo PC)
             char clave_b64[64] = "SIN_CLAVE";
