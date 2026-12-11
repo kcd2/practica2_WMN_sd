@@ -334,389 +334,375 @@
   </main>
 
   <script>
-    const statusLabels = {
+    const NOMBRES_ESTADO = {
       DISPONIBLE: 'Disponible',
       REGANDO: 'Regando',
       FUGA: 'Fuga',
       FUERA_SERVICIO: 'Fuera de servicio',
       DESCONECTADA: 'Desconectada'
     };
-    const HIGHLIGHT_MS = 2600; // tiempo que se resalta una fila cuando cambia de estado
-    const previousStatus = new Map(); // último estado conocido de cada estación
-    const changedAt = new Map(); // momento en el que cambió de estado cada estación
-    let lastUpdate = 0; // momento de la última respuesta correcta de Central
-    const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar', REVOCAR: 'Revocar claves' };
-    let stationOptionsKey = ''; // estaciones que hay ahora en el desplegable del mando
+    const NOMBRES_ORDEN = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar', REVOCAR: 'Revocar claves' };
+    const MS_RESALTE = 2600; // lo que dura resaltada una fila que cambia de estado
+    const estadoAnterior = {}; // último estado de cada estación
+    const momentoCambio = {}; // cuándo cambió de estado cada estación
+    let ultimaRespuesta = 0; // hora de la última respuesta buena de Central
+    let estacionesDesplegable = ''; // estaciones que hay ahora en el desplegable del mando
 
-    // escapa el texto antes de meterlo en el html
-    function escapeHtml(value) {
-      return String(value ?? '').replace(/[&<>"']/g,
-        character => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-        }[character]));
+    function elemento(id) {
+      return document.getElementById(id);
     }
 
-    // deja el estado como lo espera el panel (DESCONECTADA si no lo conoce)
-    function normalizeStatus(value) {
-      const status = String(value ?? 'DESCONECTADA').trim().toUpperCase().replace(/[\s-]+/g, '_');
-      if (Object.hasOwn(statusLabels, status)) {
-        return status;
+    // escapa el texto antes de meterlo en el html
+    function escapar(valor) {
+      if (valor === null || valor === undefined) {
+        valor = '';
+      }
+      return String(valor).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    // si Central manda un estado que no conozco lo trato como DESCONECTADA
+    function estadoDe(estacion) {
+      if (NOMBRES_ESTADO[estacion.estado]) {
+        return estacion.estado;
       }
       return 'DESCONECTADA';
     }
 
     // número con una decimal (330,0)
-    function formatNumber(value) {
-      if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) {
+    function numero(valor) {
+      if (valor === null || valor === undefined || valor === '' || isNaN(Number(valor))) {
         return '—';
       }
-      return Number(value).toLocaleString('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      return Number(valor).toLocaleString('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     }
 
     // solo cambio el texto si es distinto
-    function setText(element, text) {
-      if (element.textContent !== text) {
-        element.textContent = text;
+    function ponerTexto(el, texto) {
+      if (el.textContent !== texto) {
+        el.textContent = texto;
       }
     }
 
     // milisegundos -> "hace 12 s"
-    function formatAgo(ms) {
-      const seconds = Math.floor(ms / 1000);
-      if (seconds < 2) {
+    function haceCuanto(ms) {
+      const segundos = Math.floor(ms / 1000);
+      if (segundos < 2) {
         return 'hace un momento';
       }
-      if (seconds < 60) {
-        return `hace ${seconds} s`;
+      if (segundos < 60) {
+        return 'hace ' + segundos + ' s';
       }
-      const minutes = Math.floor(seconds / 60);
-      if (minutes < 60) {
-        return `hace ${minutes} min ${seconds % 60} s`;
+      const minutos = Math.floor(segundos / 60);
+      if (minutos < 60) {
+        return 'hace ' + minutos + ' min ' + (segundos % 60) + ' s';
       }
       return 'hace más de una hora';
     }
 
     // indicador de conexión con Central y aviso de caída
-    function setApiState(connected) {
-      const pill = document.getElementById('apiStatus');
-      pill.classList.toggle('connected', connected);
-      pill.classList.toggle('disconnected', !connected);
-      let statusText = 'Sin conexión con Central';
-      if (connected) {
-        statusText = 'Central conectada';
-      }
-      setText(document.getElementById('apiStatusText'), statusText);
+    function ponerConexion(conectada) {
+      const pastilla = elemento('apiStatus');
+      pastilla.classList.toggle('connected', conectada);
+      pastilla.classList.toggle('disconnected', !conectada);
+      ponerTexto(elemento('apiStatusText'), conectada ? 'Central conectada' : 'Sin conexión con Central');
 
-      document.body.classList.toggle('is-stale', !connected && lastUpdate > 0);
-      document.getElementById('apiAlert').hidden = connected;
-      if (!connected) {
-        if (lastUpdate) {
-          setText(document.getElementById('alertTitle'), 'Central no responde');
-          setText(document.getElementById('alertText'), 'Lo que ves son los últimos datos que llegaron y puede no estar al día. El panel sigue intentándolo cada segundo.');
-        } else {
-          setText(document.getElementById('alertTitle'), 'No se puede conectar con Central');
-          setText(document.getElementById('alertText'), 'Comprueba que WM_Central está en marcha. El panel lo sigue intentando cada segundo.');
-        }
+      document.body.classList.toggle('is-stale', !conectada && ultimaRespuesta > 0);
+      elemento('apiAlert').hidden = conectada;
+      if (conectada) {
+        return;
+      }
+      if (ultimaRespuesta) {
+        ponerTexto(elemento('alertTitle'), 'Central no responde');
+        ponerTexto(elemento('alertText'), 'Lo que ves son los últimos datos que llegaron y puede no estar al día. El panel sigue intentándolo cada segundo.');
+      } else {
+        ponerTexto(elemento('alertTitle'), 'No se puede conectar con Central');
+        ponerTexto(elemento('alertText'), 'Comprueba que WM_Central está en marcha. El panel lo sigue intentando cada segundo.');
       }
     }
 
     // cuánto hace de la última respuesta de Central
-    function updateFreshness() {
-      const label = document.getElementById('updatedAt');
-      if (!lastUpdate) {
-        setText(label, 'Aún sin datos');
+    function ponerActualizado() {
+      const texto = elemento('updatedAt');
+      if (!ultimaRespuesta) {
+        ponerTexto(texto, 'Aún sin datos');
         return;
       }
-      setText(label, `Actualizado ${formatAgo(Date.now() - lastUpdate)}`);
-      label.title = `Última respuesta a las ${new Date(lastUpdate).toLocaleTimeString('es-ES')}`;
+      ponerTexto(texto, 'Actualizado ' + haceCuanto(Date.now() - ultimaRespuesta));
+      texto.title = 'Última respuesta a las ' + new Date(ultimaRespuesta).toLocaleTimeString('es-ES');
     }
 
     // cuenta las estaciones de cada estado y ajusta la barra del resumen
-    function renderSummary(stations) {
-      const counts = { DISPONIBLE: 0, REGANDO: 0, FUGA: 0, FUERA_SERVICIO: 0, DESCONECTADA: 0 };
-      stations.forEach(station => {
-        counts[normalizeStatus(station.estado ?? station.status)]++;
-      });
-      Object.entries(counts).forEach(([status, count]) => {
-        setText(document.getElementById(`count-${status}`), String(count));
-        const segment = document.getElementById(`level-${status}`);
-        segment.hidden = count === 0;
-        segment.style.flexGrow = count;
-      });
-      document.getElementById('count-FUGA').closest('.state-item').classList.toggle('alert-on', counts.FUGA > 0);
-      let total = `${stations.length} estaciones`;
-      if (stations.length === 1) {
-        total = '1 estación';
+    function pintarResumen(estaciones) {
+      const cuenta = { DISPONIBLE: 0, REGANDO: 0, FUGA: 0, FUERA_SERVICIO: 0, DESCONECTADA: 0 };
+      for (const estacion of estaciones) {
+        cuenta[estadoDe(estacion)]++;
       }
-      setText(document.getElementById('stationCount'), total);
+      for (const estado in cuenta) {
+        ponerTexto(elemento('count-' + estado), String(cuenta[estado]));
+        const trozo = elemento('level-' + estado);
+        trozo.hidden = cuenta[estado] === 0;
+        trozo.style.flexGrow = cuenta[estado];
+      }
+      elemento('count-FUGA').closest('.state-item').classList.toggle('alert-on', cuenta.FUGA > 0);
+      ponerTexto(elemento('stationCount'), estaciones.length === 1 ? '1 estación' : estaciones.length + ' estaciones');
     }
 
     // texto de la alerta de clima de la estación, '' si no tiene
-    function weatherText(station, status) {
-      const alert = station.alerta;
-      if (!alert || typeof alert !== 'object') {
+    function textoClima(estacion, estado) {
+      const alerta = estacion.alerta;
+      if (!alerta) {
         return '';
       }
-      let text = `Alerta de clima: ${String(alert.motivo ?? '').toLowerCase()} en ${alert.ciudad ?? '—'}`;
-      const temperature = alert.temperatura;
-      if (temperature !== null && temperature !== undefined && Number.isFinite(Number(temperature))) {
-        text += ` (${formatNumber(temperature)} ºC)`;
+      let texto = 'Alerta de clima: ' + String(alerta.motivo || '').toLowerCase() + ' en ' + (alerta.ciudad || '—');
+      if (alerta.temperatura !== null && alerta.temperatura !== undefined) {
+        texto += ' (' + numero(alerta.temperatura) + ' ºC)';
       }
-      if (status === 'REGANDO') {
-        text += '. Al terminar el riego quedará fuera de servicio';
+      if (estado === 'REGANDO') {
+        texto += '. Al terminar el riego quedará fuera de servicio';
       }
-      return text;
+      return texto;
     }
 
-    // construye las filas de la tabla con las estaciones recibidas
-    function renderStations(stations) {
-      const body = document.getElementById('stationsBody');
-      if (!stations.length) {
-        body.innerHTML = '<tr><td class="table-message" colspan="6">Central todavía no tiene estaciones registradas.</td></tr>';
+    // filas de la tabla de estaciones
+    function pintarEstaciones(estaciones) {
+      const cuerpo = elemento('stationsBody');
+      if (estaciones.length === 0) {
+        cuerpo.innerHTML = '<tr><td class="table-message" colspan="6">Central todavía no tiene estaciones registradas.</td></tr>';
         return;
       }
 
-      const now = Date.now();
-      body.innerHTML = stations.map(station => {
-        // fila con el estado y las lecturas de la estación
-        const status = normalizeStatus(station.estado ?? station.status);
-        const id = String(station.id ?? station.id_estacion ?? '—');
-        if (previousStatus.has(id) && previousStatus.get(id) !== status) {
-          changedAt.set(id, now);
+      const ahora = Date.now();
+      let html = '';
+      for (const estacion of estaciones) {
+        const estado = estadoDe(estacion);
+        const id = String(estacion.id);
+        if (estadoAnterior[id] && estadoAnterior[id] !== estado) {
+          momentoCambio[id] = ahora;
         }
-        previousStatus.set(id, status);
+        estadoAnterior[id] = estado;
 
-        const watering = status === 'REGANDO';
-        const rowClasses = [];
-        let rowStyle = '';
-        if (!watering) {
-          rowClasses.push('idle'); // en el móvil no se muestran caudal, volumen ni operario
+        const regando = estado === 'REGANDO';
+        const clases = [];
+        let estilo = '';
+        if (!regando) {
+          clases.push('idle'); // en el móvil no se muestran caudal, volumen ni operario
         }
-        // si cambió de estado hace poco la resalto (el retraso negativo es para que la animación no empiece de nuevo en cada repintado)
-        const since = now - (changedAt.get(id) ?? -Infinity);
-        if (since < HIGHLIGHT_MS) {
-          rowClasses.push('changed');
-          rowStyle = ` style="--desde: -${since}ms"`;
+        // si cambió de estado hace poco la resalto; con el retraso negativo la animación no vuelve a empezar al repintar
+        const desde = ahora - (momentoCambio[id] || 0);
+        if (momentoCambio[id] && desde < MS_RESALTE) {
+          clases.push('changed');
+          estilo = ' style="--desde: -' + desde + 'ms"';
         }
-        let rowAttributes = rowStyle;
-        if (rowClasses.length) {
-          rowAttributes = ` class="${rowClasses.join(' ')}"${rowStyle}`;
-        }
+        const atributos = (clases.length ? ' class="' + clases.join(' ') + '"' : '') + estilo;
 
-        let flow = '<span class="muted-value">—</span>';
-        let volume = '<span class="muted-value">—</span>';
-        let operator = '<span class="muted-value">—</span>';
-        if (watering) {
-          let flowValue = station.caudal;
-          let volumeValue = station.volumen;
-          operator = escapeHtml(station.operario || station.operator || '—');
-          if (flowValue === null || flowValue === undefined) {
-            flowValue = station.flowRate;
-          }
-          if (volumeValue === null || volumeValue === undefined) {
-            volumeValue = station.volume;
-          }
-          flow = `${formatNumber(flowValue)}<span class="unit">L/min</span>`;
-          volume = `${formatNumber(volumeValue)}<span class="unit">L</span>`;
+        let caudal = '<span class="muted-value">—</span>';
+        let volumen = '<span class="muted-value">—</span>';
+        let operario = '<span class="muted-value">—</span>';
+        if (regando) {
+          caudal = numero(estacion.caudal) + '<span class="unit">L/min</span>';
+          volumen = numero(estacion.volumen) + '<span class="unit">L</span>';
+          operario = escapar(estacion.operario || '—');
         }
-        let weather = '';
-        const weatherMessage = weatherText(station, status);
-        if (weatherMessage) {
-          weather = `<span class="weather-note">${escapeHtml(weatherMessage)}</span>`;
+        let clima = '';
+        const aviso = textoClima(estacion, estado);
+        if (aviso) {
+          clima = '<span class="weather-note">' + escapar(aviso) + '</span>';
         }
-        return `<tr${rowAttributes}>
-          <td class="cell-id" data-label="Estación"><span class="station-id">${escapeHtml(id)}</span></td>
-          <td class="cell-location" data-label="Ubicación">${escapeHtml(station.ubicacion ?? station.location ?? '—')}${weather}</td>
-          <td class="cell-status" data-label="Estado"><span class="badge ${status}">${statusLabels[status]}</span></td>
-          <td class="cell-flow num" data-label="Caudal">${flow}</td>
-          <td class="cell-volume num" data-label="Volumen">${volume}</td>
-          <td class="cell-operator" data-label="Operario">${operator}</td>
-        </tr>`;
-      }).join('');
+        html += '<tr' + atributos + '>'
+          + '<td class="cell-id" data-label="Estación"><span class="station-id">' + escapar(id) + '</span></td>'
+          + '<td class="cell-location" data-label="Ubicación">' + escapar(estacion.ubicacion || '—') + clima + '</td>'
+          + '<td class="cell-status" data-label="Estado"><span class="badge ' + estado + '">' + NOMBRES_ESTADO[estado] + '</span></td>'
+          + '<td class="cell-flow num" data-label="Caudal">' + caudal + '</td>'
+          + '<td class="cell-volume num" data-label="Volumen">' + volumen + '</td>'
+          + '<td class="cell-operator" data-label="Operario">' + operario + '</td>'
+          + '</tr>';
+      }
+      cuerpo.innerHTML = html;
     }
 
     // rellena el desplegable del mando sin perder la estación elegida
-    function renderStationOptions(stations) {
-      const options = stations.map(station => ({
-        id: String(station.id ?? station.id_estacion ?? ''),
-        location: String(station.ubicacion ?? station.location ?? '')
-      })).filter(option => option.id);
-      const key = options.map(option => `${option.id}|${option.location}`).join(';');
-      if (key === stationOptionsKey) {
+    function pintarDesplegable(estaciones) {
+      let lista = '';
+      for (const estacion of estaciones) {
+        lista += estacion.id + '|' + estacion.ubicacion + ';';
+      }
+      if (lista === estacionesDesplegable) {
         return; // si no cambió no lo repinto, así no se cierra el desplegable
       }
-      stationOptionsKey = key;
-      const select = document.getElementById('commandTarget');
-      const selected = select.value;
-      select.innerHTML = '<option value="TODAS">Todas las estaciones</option>' + options.map(option => {
-        // una opción por estación con su ubicación
-        let label = option.id;
-        if (option.location) {
-          label = `${option.id} · ${option.location}`;
+      estacionesDesplegable = lista;
+      const desplegable = elemento('commandTarget');
+      const elegida = desplegable.value;
+      let html = '<option value="TODAS">Todas las estaciones</option>';
+      for (const estacion of estaciones) {
+        let texto = estacion.id;
+        if (estacion.ubicacion) {
+          texto += ' · ' + estacion.ubicacion;
         }
-        return `<option value="${escapeHtml(option.id)}">${escapeHtml(label)}</option>`;
-      }).join('');
-      if (Array.from(select.options).some(option => option.value === selected)) {
-        select.value = selected;
+        html += '<option value="' + escapar(estacion.id) + '">' + escapar(texto) + '</option>';
+      }
+      desplegable.innerHTML = html;
+      for (const opcion of desplegable.options) {
+        if (opcion.value === elegida) {
+          desplegable.value = elegida;
+        }
       }
     }
 
     // enseña debajo del formulario cómo fue la última orden
-    function showCommandResult(text, kind) {
-      const result = document.getElementById('commandResult');
-      result.textContent = text;
-      result.className = `command-result ${kind}`;
+    function ponerResultado(texto, tipo) {
+      const resultado = elemento('commandResult');
+      resultado.textContent = texto;
+      resultado.className = 'command-result ' + tipo;
     }
 
     // texto cuando Central aplicó la orden
-    function commandSuccessText(action, target, data) {
-      if (target === 'TODAS' && action === 'INICIAR_RIEGO') {
-        return `Iniciar riego de ${data.segundos} s: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
+    function textoHecho(orden, destino, datos) {
+      if (destino === 'TODAS' && orden === 'INICIAR_RIEGO') {
+        return 'Iniciar riego de ' + datos.segundos + ' s: aplicada en ' + datos.aplicadas + ' de ' + datos.total + ' estaciones.';
       }
-      if (target === 'TODAS') {
-        return `${actionNames[action]}: aplicada en ${data.aplicadas} de ${data.total} estaciones.`;
+      if (destino === 'TODAS') {
+        return NOMBRES_ORDEN[orden] + ': aplicada en ' + datos.aplicadas + ' de ' + datos.total + ' estaciones.';
       }
-      if (action === 'INICIAR_RIEGO') {
-        return `Riego de ${data.segundos} s iniciado en ${target}.`;
+      if (orden === 'INICIAR_RIEGO') {
+        return 'Riego de ' + datos.segundos + ' s iniciado en ' + destino + '.';
       }
-      if (action === 'BLOQUEAR') {
-        return `${target} bloqueada: queda fuera de servicio.`;
+      if (orden === 'BLOQUEAR') {
+        return destino + ' bloqueada: queda fuera de servicio.';
       }
-      if (action === 'REVOCAR') {
-        return `Claves de ${target} revocadas: queda fuera de servicio hasta que su Monitor se autentique.`;
+      if (orden === 'REVOCAR') {
+        return 'Claves de ' + destino + ' revocadas: queda fuera de servicio hasta que su Monitor se autentique.';
       }
-      return `${target} activada.`;
+      return destino + ' activada.';
     }
 
     // texto cuando la estación existe pero su estado no deja hacer la orden (409)
-    function commandConflictText(action, target) {
-      if (target === 'TODAS') {
+    function textoNoSePuede(orden, destino) {
+      if (destino === 'TODAS') {
         return 'Ninguna estación estaba en un estado que permita esa orden.';
       }
-      if (action === 'INICIAR_RIEGO') {
-        return `${target} no puede regar ahora: tiene que estar disponible y sin alerta de clima.`;
+      if (orden === 'INICIAR_RIEGO') {
+        return destino + ' no puede regar ahora: tiene que estar disponible y sin alerta de clima.';
       }
-      if (action === 'ACTIVAR') {
-        return `${target} no se puede activar: no está fuera de servicio, tiene una alerta de clima o las claves revocadas.`;
+      if (orden === 'ACTIVAR') {
+        return destino + ' no se puede activar: no está fuera de servicio, tiene una alerta de clima o las claves revocadas.';
       }
-      if (action === 'REVOCAR') {
-        return `${target} no tiene claves que revocar (no está autenticada).`;
+      if (orden === 'REVOCAR') {
+        return destino + ' no tiene claves que revocar (no está autenticada).';
       }
-      return `Central no ha podido aplicar la orden en ${target}.`;
+      return 'Central no ha podido aplicar la orden en ' + destino + '.';
     }
 
     // manda la orden a Central (POST /api/ordenes) con la clave en X-API-Key
-    async function sendCommand(event) {
-      event.preventDefault();
-      const action = document.getElementById('commandAction').value;
-      const target = document.getElementById('commandTarget').value;
-      const keyInput = document.getElementById('commandKey');
-      const button = document.getElementById('commandSend');
-      if (!keyInput.value) {
-        showCommandResult('Escribe la clave de Central para poder enviar órdenes.', 'error');
-        keyInput.focus();
+    async function mandarOrden(evento) {
+      evento.preventDefault();
+      const orden = elemento('commandAction').value;
+      const destino = elemento('commandTarget').value;
+      const clave = elemento('commandKey');
+      const boton = elemento('commandSend');
+      if (!clave.value) {
+        ponerResultado('Escribe la clave de Central para poder enviar órdenes.', 'error');
+        clave.focus();
         return;
       }
-      if (/[^\x20-\x7e]/.test(keyInput.value)) {
-        showCommandResult('La clave solo puede tener letras sin tildes, números y símbolos básicos.', 'error');
-        keyInput.focus();
+      if (/[^\x20-\x7e]/.test(clave.value)) {
+        ponerResultado('La clave solo puede tener letras sin tildes, números y símbolos básicos.', 'error');
+        clave.focus();
         return;
       }
-      const order = { accion: action, destino: target };
-      if (action === 'INICIAR_RIEGO') {
+      const cuerpo = { accion: orden, destino: destino };
+      if (orden === 'INICIAR_RIEGO') {
         // el riego dura lo que se pida aquí, igual que cuando lo pide un operario
-        const secondsInput = document.getElementById('commandSeconds');
-        const seconds = Number(secondsInput.value);
-        if (!/^\d+$/.test(secondsInput.value) || seconds < 1 || seconds > 86400) {
-          showCommandResult('Escribe cuántos segundos dura el riego (un número entero entre 1 y 86400).', 'error');
-          secondsInput.focus();
+        const campo = elemento('commandSeconds');
+        const segundos = Number(campo.value);
+        if (!/^\d+$/.test(campo.value) || segundos < 1 || segundos > 86400) {
+          ponerResultado('Escribe cuántos segundos dura el riego (un número entero entre 1 y 86400).', 'error');
+          campo.focus();
           return;
         }
-        order.segundos = seconds;
+        cuerpo.segundos = segundos;
       }
-      button.disabled = true;
-      showCommandResult('Enviando la orden a Central…', 'pending');
+      boton.disabled = true;
+      ponerResultado('Enviando la orden a Central…', 'pending');
       try {
-        const response = await fetch('/api/ordenes', {
+        const respuesta = await fetch('/api/ordenes', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-API-Key': keyInput.value },
-          body: JSON.stringify(order),
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': clave.value },
+          body: JSON.stringify(cuerpo),
           cache: 'no-store',
-          signal: AbortSignal.timeout?.(5000)
+          signal: AbortSignal.timeout(5000)
         });
-        let data = {};
+        let datos = {};
         try {
-          data = await response.json();
-        } catch (_) {
-          data = {};
+          datos = await respuesta.json();
+        } catch (e) {
+          datos = {};
         }
-        if (response.ok) {
-          showCommandResult(commandSuccessText(action, target, data), 'ok');
-        } else if (response.status === 401) {
-          showCommandResult('La clave no es correcta.', 'error');
-          keyInput.select();
-        } else if (response.status === 404) {
-          showCommandResult(`${target} no está registrada en Central.`, 'error');
-        } else if (response.status === 409) {
-          showCommandResult(commandConflictText(action, target), 'error');
+        if (respuesta.ok) {
+          ponerResultado(textoHecho(orden, destino, datos), 'ok');
+        } else if (respuesta.status === 401) {
+          ponerResultado('La clave no es correcta.', 'error');
+          clave.select();
+        } else if (respuesta.status === 404) {
+          ponerResultado(destino + ' no está registrada en Central.', 'error');
+        } else if (respuesta.status === 409) {
+          ponerResultado(textoNoSePuede(orden, destino), 'error');
         } else {
-          showCommandResult(data.error || `Central ha respondido con el código ${response.status}.`, 'error');
+          ponerResultado(datos.error || 'Central ha respondido con el código ' + respuesta.status + '.', 'error');
         }
-      } catch (_) {
-        showCommandResult('No se ha podido contactar con Central. Vuelve a intentarlo.', 'error');
+      } catch (e) {
+        ponerResultado('No se ha podido contactar con Central. Vuelve a intentarlo.', 'error');
       } finally {
-        button.disabled = false;
+        boton.disabled = false;
       }
     }
 
     // pide /api/status y refresca el panel
     async function actualizarPanel() {
       try {
-        // si Central tarda más de 3 s en contestar se considera que no responde
-        const response = await fetch('/api/status', { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout?.(3000) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
-        if (!data || !Array.isArray(data.stations)) {
-          throw new Error('Formato de respuesta no válido');
+        // si Central tarda más de 3 s en contestar lo doy por caído
+        const respuesta = await fetch('/api/status', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+        if (!respuesta.ok) {
+          throw new Error('HTTP ' + respuesta.status);
+        }
+        const datos = await respuesta.json();
+        if (!datos || !Array.isArray(datos.stations)) {
+          throw new Error('respuesta no válida');
         }
 
-        lastUpdate = Date.now();
-        setApiState(true);
-        const central = String(data.central ?? 'Sin dato');
-        const centralEl = document.getElementById('centralStatus');
-        setText(centralEl, central.charAt(0).toUpperCase() + central.slice(1).toLowerCase());
-        let centralClass = 'unknown';
-        if (/operativ|\bok\b|conectad/i.test(central)) {
-          centralClass = 'good';
-        }
-        centralEl.className = `info-value ${centralClass}`;
-        setText(document.getElementById('lastRequest'), data.ultima_peticion || 'Sin peticiones recientes');
-        renderSummary(data.stations);
-        renderStations(data.stations);
-        renderStationOptions(data.stations);
-      } catch (_) {
-        setApiState(false);
-        const centralEl = document.getElementById('centralStatus');
-        setText(centralEl, 'Sin respuesta');
-        centralEl.className = 'info-value bad';
-        if (!lastUpdate) {
-          document.getElementById('stationsBody').innerHTML = '<tr><td class="table-message" colspan="6">No se han podido cargar las estaciones de WM_Central.</td></tr>';
+        ultimaRespuesta = Date.now();
+        ponerConexion(true);
+        const central = String(datos.central || 'Sin dato');
+        const textoCentral = elemento('centralStatus');
+        ponerTexto(textoCentral, central.charAt(0).toUpperCase() + central.slice(1).toLowerCase());
+        textoCentral.className = 'info-value ' + (central === 'OPERATIVA' ? 'good' : 'unknown');
+        ponerTexto(elemento('lastRequest'), datos.ultima_peticion || 'Sin peticiones recientes');
+        pintarResumen(datos.stations);
+        pintarEstaciones(datos.stations);
+        pintarDesplegable(datos.stations);
+      } catch (e) {
+        ponerConexion(false);
+        const textoCentral = elemento('centralStatus');
+        ponerTexto(textoCentral, 'Sin respuesta');
+        textoCentral.className = 'info-value bad';
+        if (!ultimaRespuesta) {
+          elemento('stationsBody').innerHTML = '<tr><td class="table-message" colspan="6">No se han podido cargar las estaciones de WM_Central.</td></tr>';
         }
       } finally {
-        updateFreshness();
-        window.setTimeout(actualizarPanel, 1000);
+        ponerActualizado();
+        setTimeout(actualizarPanel, 1000);
       }
     }
 
     // los segundos solo hacen falta para iniciar riego
-    function updateSecondsField() {
-      document.getElementById('commandSeconds').disabled = document.getElementById('commandAction').value !== 'INICIAR_RIEGO';
+    function activarSegundos() {
+      elemento('commandSeconds').disabled = elemento('commandAction').value !== 'INICIAR_RIEGO';
     }
 
-    document.getElementById('commandForm').addEventListener('submit', sendCommand);
-    document.getElementById('commandAction').addEventListener('change', updateSecondsField);
-    updateSecondsField();
-    window.setInterval(updateFreshness, 1000);
+    elemento('commandForm').addEventListener('submit', mandarOrden);
+    elemento('commandAction').addEventListener('change', activarSegundos);
+    activarSegundos();
+    setInterval(ponerActualizado, 1000);
     actualizarPanel();
   </script>
 </body>
