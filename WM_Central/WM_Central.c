@@ -96,7 +96,7 @@ int leer_segundos_riego(const char *texto) {
     return (int)valor;
 }
 
-// guarda un evento en la tabla auditoria y en db_data/auditoria.log (#30)
+// guarda un evento en la tabla auditoria y en db_data/auditoria.log
 // cuándo, quién, desde dónde, qué, a qué recurso, resultado y detalle (nunca claves)
 void auditar(const char *origen, const char *id_origen, const char *ip, const char *accion,
              const char *recurso, const char *resultado, const char *detalle) {
@@ -164,7 +164,7 @@ void auditar(const char *origen, const char *id_origen, const char *ip, const ch
     }
 }
 
-// guarda la última petición del operario para la API (#18)
+// guarda la última petición del operario para la API
 void anotar_peticion_operario(sqlite3 *db, const char *id_operario, const char *id_estacion, const char *resultado) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = "UPDATE operarios SET ultima_peticion = CAST(strftime('%s','now') AS INTEGER), ultima_estacion = ?, ultimo_resultado = ? WHERE id = ?;";
@@ -776,7 +776,7 @@ void limpiar_texto(const char *texto, char *destino, size_t tam) {
     destino[j] = '\0';
 }
 
-// hilo de alertas de clima (#34): cada segundo mira la tabla alertas y para o reactiva estaciones
+// hilo de alertas de clima: cada segundo mira la tabla alertas y para o reactiva estaciones
 // si está regando termina el riego y después queda fuera de servicio
 void *hilo_alertas_clima(void *arg) {
     (void)arg;
@@ -1374,7 +1374,7 @@ int ejecutar_orden_central(sqlite3 *db, int opcion, const char *id_estacion, int
         return revocar_claves_estacion(db, id_estacion);
     }
 
-    // con alerta de clima no se puede regar ni activar (#34), ni regar si las claves no coinciden; si bloqueo a mano quito la marca del clima
+    // con alerta de clima no se puede regar ni activar, ni regar si las claves no coinciden; si bloqueo a mano quito la marca del clima
     if (opcion == 1) {
         sql = "UPDATE estaciones SET estado = 'REGANDO', caudal = 0.0, volumen = 0.0, operario = 'CENTRAL', riego_inicio = CAST(strftime('%s','now') AS INTEGER), riego_fin = NULL WHERE id = ? AND estado = 'DISPONIBLE' AND incidencia IS NULL AND NOT EXISTS (SELECT 1 FROM alertas WHERE alertas.id_ws = estaciones.id);";
     } else if (opcion == 2) {
@@ -1919,7 +1919,7 @@ void *atender_cliente_http(void *arg) {
                         escapar_json(id_texto, e_id, sizeof(e_id));
                         escapar_json(ubicacion_texto, e_ubicacion, sizeof(e_ubicacion));
                         escapar_json(operario_texto, e_operario, sizeof(e_operario));
-                        // alerta de clima (#34) o null
+                        // alerta de clima o null
                         char alerta[640] = "null";
                         const char *motivo = (const char *)sqlite3_column_text(stmt, 6);
                         if (motivo != NULL) {
@@ -2154,7 +2154,7 @@ void autenticar_estacion(const char *id_ws, const char *datos, const char *ip, c
     OPENSSL_cleanse(clave_token, sizeof(clave_token));
 }
 
-// descifra ENC#<id_ws>#<base64> y comprueba que el mensaje es de esa misma estación (#26)
+// descifra ENC#<id_ws>#<base64> y comprueba que el mensaje es de esa misma estación
 // devuelve 0 si vale, -2 si la estación no tiene clave y -1 si no se entiende (lo apunto en la auditoría)
 int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_id, const char *ip) {
     unsigned char clave[CLAVE_BYTES];
@@ -2207,7 +2207,7 @@ int descifrar_trama_estacion(char *mensaje, size_t tam, char *id_ws, size_t tam_
     return 0;
 }
 
-// cifra la respuesta a la estación con su clave (#26)
+// cifra la respuesta a la estación con su clave
 void cifrar_respuesta_estacion(const char *id_ws, char *respuesta, size_t tam) {
     unsigned char clave[CLAVE_BYTES];
     char texto[512];
@@ -2533,7 +2533,7 @@ int main(int argc, char *argv[]) {
                              "descripcion TEXT, "
                              "error TEXT, "
                              "fecha_hora TEXT NOT NULL);"
-                             // auditoría (#30): con los triggers no se puede modificar ni borrar
+                             // auditoría: con los triggers no se puede modificar ni borrar
                              "CREATE TABLE IF NOT EXISTS auditoria ("
                              "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                              "fecha_hora TEXT NOT NULL, "

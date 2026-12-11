@@ -1,7 +1,7 @@
 #ifndef CIFRADO_H
 #define CIFRADO_H
 
-// funciones de cifrado comunes para Central, Monitor y Engine (#25)
+// funciones de cifrado comunes para Central, Monitor y Engine
 // AES-256-GCM, el resultado es base64( IV 12 bytes | cifrado | etiqueta 16 bytes )
 
 #define CLAVE_BYTES 32     // AES-256 => clave de 32 bytes

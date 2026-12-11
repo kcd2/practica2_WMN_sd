@@ -1,4 +1,4 @@
-// prueba de las funciones de cifrado (#25)
+// prueba de las funciones de cifrado
 // se compila desde la raíz: gcc -Wall -o prueba_cifrado comun/prueba_cifrado.c comun/cifrado.c -lcrypto
 #include <stdio.h>
 #include <string.h>

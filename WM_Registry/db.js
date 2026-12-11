@@ -13,7 +13,7 @@ db.serialize(() => {
   db.run('PRAGMA journal_mode = WAL;');
   db.run('PRAGMA busy_timeout = 3000;');
 
-  // Tabla de estaciones igual que en WM_Central.c, por si el Registry arranca antes que Central
+  // tabla de estaciones igual que en WM_Central.c, por si el Registry arranca antes que Central
   db.run(`
     CREATE TABLE IF NOT EXISTS estaciones (
       id TEXT PRIMARY KEY,
@@ -30,7 +30,7 @@ db.serialize(() => {
     );
   `);
 
-  // Tabla nueva de credenciales (#16)
+  // credenciales de las estaciones
   db.run(`
     CREATE TABLE IF NOT EXISTS credenciales (
       id_ws TEXT PRIMARY KEY,
@@ -45,7 +45,7 @@ db.serialize(() => {
   db.run('ALTER TABLE credenciales ADD COLUMN token TEXT DEFAULT NULL', () => {});
   db.run('ALTER TABLE credenciales ADD COLUMN token_caduca INTEGER DEFAULT NULL', () => {});
 
-  // Auditoría igual que en Central y API_Central (#30), los triggers no dejan modificar ni borrar
+  // auditoría igual que en Central y API_Central; los triggers no dejan modificar ni borrar
   db.run(`
     CREATE TABLE IF NOT EXISTS auditoria (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
