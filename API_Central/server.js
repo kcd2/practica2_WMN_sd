@@ -74,7 +74,7 @@ function textoValido(texto) {
   return typeof texto === 'string' && texto.trim().length > 0 && texto.length <= 100;
 }
 
-// auditoría (#30): misma tabla y mismo fichero que auditar() de Central
+// auditoría: misma tabla y mismo fichero que auditar() de Central
 function auditar(origen, idOrigen, ip, accion, recurso, resultado, detalle) {
   const evento = { fecha_hora: ahoraISO(), origen, id_origen: idOrigen, ip, accion, recurso, resultado, detalle };
   db.run(

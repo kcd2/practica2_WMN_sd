@@ -348,16 +348,15 @@
     const actionNames = { INICIAR_RIEGO: 'Iniciar riego', BLOQUEAR: 'Bloquear', ACTIVAR: 'Activar', REVOCAR: 'Revocar claves' };
     let stationOptionsKey = ''; // estaciones que hay ahora en el desplegable del mando
 
-    // escapa caracteres especiales antes de mostrarlos como texto.
+    // escapa el texto antes de meterlo en el html
     function escapeHtml(value) {
       return String(value ?? '').replace(/[&<>"']/g,
-        // cambia cada carácter especial por su entidad HTML equivalente.
         character => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
         }[character]));
     }
 
-    // convierte el estado recibido al formato de la interfaz.
+    // deja el estado como lo espera el panel (DESCONECTADA si no lo conoce)
     function normalizeStatus(value) {
       const status = String(value ?? 'DESCONECTADA').trim().toUpperCase().replace(/[\s-]+/g, '_');
       if (Object.hasOwn(statusLabels, status)) {
@@ -366,7 +365,7 @@
       return 'DESCONECTADA';
     }
 
-    // da formato a una lectura numérica para mostrarla en pantalla (330,0).
+    // número con una decimal (330,0)
     function formatNumber(value) {
       if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) {
         return '—';
@@ -374,14 +373,14 @@
       return Number(value).toLocaleString('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     }
 
-    // cambia el texto solo si es distinto, para no repintar ni repetir avisos de accesibilidad.
+    // solo cambio el texto si es distinto
     function setText(element, text) {
       if (element.textContent !== text) {
         element.textContent = text;
       }
     }
 
-    // pasa un tiempo en milisegundos a "hace 12 s".
+    // milisegundos -> "hace 12 s"
     function formatAgo(ms) {
       const seconds = Math.floor(ms / 1000);
       if (seconds < 2) {
@@ -397,7 +396,7 @@
       return 'hace más de una hora';
     }
 
-    // Actualiza el indicador de conexión con Central y el aviso de caída.
+    // indicador de conexión con Central y aviso de caída
     function setApiState(connected) {
       const pill = document.getElementById('apiStatus');
       pill.classList.toggle('connected', connected);
@@ -421,7 +420,7 @@
       }
     }
 
-    // muestra cuánto hace de la última respuesta correcta de Central.
+    // cuánto hace de la última respuesta de Central
     function updateFreshness() {
       const label = document.getElementById('updatedAt');
       if (!lastUpdate) {
@@ -432,7 +431,7 @@
       label.title = `Última respuesta a las ${new Date(lastUpdate).toLocaleTimeString('es-ES')}`;
     }
 
-    // cuenta las estaciones de cada estado y ajusta la barra del resumen.
+    // cuenta las estaciones de cada estado y ajusta la barra del resumen
     function renderSummary(stations) {
       const counts = { DISPONIBLE: 0, REGANDO: 0, FUGA: 0, FUERA_SERVICIO: 0, DESCONECTADA: 0 };
       stations.forEach(station => {
@@ -479,7 +478,7 @@
 
       const now = Date.now();
       body.innerHTML = stations.map(station => {
-        // prepara una fila con el estado y las lecturas de esta estación.
+        // fila con el estado y las lecturas de la estación
         const status = normalizeStatus(station.estado ?? station.status);
         const id = String(station.id ?? station.id_estacion ?? '—');
         if (previousStatus.has(id) && previousStatus.get(id) !== status) {
@@ -493,8 +492,7 @@
         if (!watering) {
           rowClasses.push('idle'); // en el móvil no se muestran caudal, volumen ni operario
         }
-        // si cambió de estado hace poco, la fila se resalta. El retraso negativo hace que la
-        // animación siga por donde iba aunque la tabla se vuelva a pintar cada segundo.
+        // si cambió de estado hace poco la resalto (el retraso negativo es para que la animación no empiece de nuevo en cada repintado)
         const since = now - (changedAt.get(id) ?? -Infinity);
         if (since < HIGHLIGHT_MS) {
           rowClasses.push('changed');
@@ -671,7 +669,7 @@
       }
     }
 
-    // consulta la API y refresca los datos del panel.
+    // pide /api/status y refresca el panel
     async function actualizarPanel() {
       try {
         // si Central tarda más de 3 s en contestar se considera que no responde

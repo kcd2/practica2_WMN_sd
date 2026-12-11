@@ -870,7 +870,7 @@ void *hilo_consumidor_kafka(void *arg)
                     pthread_mutex_unlock(&mutex_estado_engine);
                     printf("[ENGINE] Estación marcada FUERA_SERVICIO por Central.\n");
                 }
-                if (strstr(payload, "ALERTA_CLIMA") != NULL) // alerta de clima (#34): no corto el riego, pero al acabar no admito otro
+                if (strstr(payload, "ALERTA_CLIMA") != NULL) // alerta de clima: no corto el riego, pero al acabar no admito otro
                 {
                     int riego_actual;
                     pthread_mutex_lock(&mutex_estado_engine);

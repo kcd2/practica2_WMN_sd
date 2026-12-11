@@ -19,7 +19,7 @@ function ipCliente(req) {
   return (req.ip || 'N/A').replace(/^::ffff:/, ''); // quito el ::ffff: de las ip v4
 }
 
-// auditoría (#30): misma tabla y mismo fichero que Central y API_Central
+// auditoría: misma tabla y mismo fichero que Central y API_Central
 function registrarAuditoria(idOrigen, ip, accion, resultado, descripcion) {
   const evento = {
     fecha_hora: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
